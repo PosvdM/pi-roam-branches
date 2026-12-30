@@ -1,0 +1,151 @@
+.tools,
+.versions,
+.buttons {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 2px;
+}
+.tools {
+	align-self: flex-end;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+	user-select: none;
+}
+.tools button,
+.tree button {
+	display: flex;
+	align-items: center;
+	border: 0;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: none;
+	color: inherit;
+	cursor: pointer;
+	font: inherit;
+}
+.tools button {
+	inline-size: 26px;
+	block-size: 26px;
+	padding: 4px;
+	justify-content: center;
+	opacity: 0.72;
+}
+.tools svg {
+	inline-size: 17px;
+	block-size: 17px;
+}
+.tools button:disabled {
+	opacity: 0.25;
+	cursor: default;
+}
+.tools button:hover:not(:disabled),
+.tree button:hover:not(:disabled),
+.tree button[aria-current="true"] {
+	color: var(--semantic-color-text-primary);
+	background: var(--semantic-color-background-fill-ghost-neutral-hover);
+	opacity: 1;
+}
+.versions {
+	margin-inline-end: 4px;
+	font-variant-numeric: tabular-nums;
+	gap: 1px;
+}
+@media (pointer: coarse) {
+	.tools button {
+		inline-size: 34px;
+		block-size: 34px;
+	}
+}
+.body {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	overflow: auto;
+	padding: 4px 6px 12px;
+	min-inline-size: 0;
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+}
+.body p,
+.body small {
+	display: block;
+	color: var(--semantic-color-text-secondary);
+	margin: 0;
+	font: var(--semantic-typography-ui-secondary);
+}
+.sample {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	max-block-size: 40dvh;
+	overflow: auto;
+	padding: 10px;
+	background: var(--semantic-color-background-fill-ghost-neutral-hover);
+	border-radius: 8px;
+}
+.tree {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.tree button {
+	gap: 8px;
+	text-align: start;
+	min-height: 42px;
+	padding: 8px;
+}
+.tree button:disabled {
+	cursor: default;
+}
+.tree svg {
+	flex: none;
+	inline-size: 18px;
+	block-size: 18px;
+}
+.tree span {
+	min-width: 0;
+	flex: auto;
+	overflow-wrap: anywhere;
+}
+.tree small {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	margin-bottom: 4px;
+}
+.buttons {
+	gap: 8px;
+	margin-inline-start: auto;
+}
+.editor [data-composer-send] {
+	display: none;
+}
+.editor [data-composer-footer] {
+	display: flex;
+	margin-top: 10px;
+}
+
+/* 手机弹出键盘时，原生输入框会隐藏页脚。编辑框里的保存按钮仍需可用。 */
+.body[data-branch-page] .editor [data-keyboard-up]:has([data-composer-field]:focus-within) [data-composer-footer],
+.body[data-branch-page]
+	.editor
+	[data-keyboard-up]:has([data-composer-field]:focus-within)
+	[data-composer-footer]
+	> .buttons {
+	display: flex;
+}
+.warning {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+	justify-content: center;
+	order: -1;
+	overflow-wrap: anywhere;
+	color: var(--semantic-color-text-negative);
+	font: var(--semantic-typography-ui-secondary);
+}
+.tools[data-branch-other] {
+	justify-content: flex-start;
+}
+.warning[role="status"] {
+	color: var(--semantic-color-text-secondary);
+}

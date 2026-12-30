@@ -1,0 +1,673 @@
+import assert from "node:assert/strict";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { after, before } from "node:test";
+import { BACKGROUND_CONTEXT as context, sessionOf, until, withTicks } from "@earendil-works/pi-roam/v1";
+import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
+import { AgentConversation, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import {
+	DESKTOP,
+	ids,
+	openPage,
+	owner,
+	PHONE,
+	person,
+	ROOT_CONVERSATION,
+	TEST_MODEL_PROVIDER,
+	testModelProvider,
+	thingsStore,
+} from "@earendil-works/pi-roam/v1/testing";
+import { Branches } from "../contract.ts";
+import pkg from "../package.json" with { type: "json" };
+
+let dir;
+let plugin;
+let provider;
+const companions = [];
+before(async () => {
+	dir = await mkdtemp(join(tmpdir(), "pi-roam-branches-"));
+	plugin = join(dir, pkg.name);
+	provider = join(dir, "test-provider");
+	await mkdir(plugin);
+	if (process.env.BRANCH_COMPANIONS) {
+		for (const name of ["pi-roam-chat-width", "pi-roam-continue", "pi-roam-wakeup"]) {
+			const folder = join(dir, name);
+			await cp(join(process.env.BRANCH_COMPANIONS, name), folder, { recursive: true });
+			companions.push(folder);
+		}
+	}
+	for (const file of ["package.json", "README.md", "LICENSE", ...pkg.files]) {
+		await cp(resolve(import.meta.dirname, "..", file), join(plugin, file));
+	}
+	await cp(TEST_MODEL_PROVIDER, provider, { recursive: true });
+	await copyFile(join(import.meta.dirname, "provider.ts"), join(provider, "worker.ts"));
+});
+after(async () => {
+	if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+
+const final = '[data-transcript-answer="final"]';
+async function session(t, plugins = [plugin]) {
+	const page = await openPage(
+		{
+			plugins: [...plugins, ...companions],
+			shipped: [provider],
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: DESKTOP,
+			colorScheme: "dark",
+		},
+		context,
+	);
+	t.after(() => page.close(context));
+	const { server, as, browser: b } = page;
+	const { pi } = await thingsStore(server.host, context);
+	const id = await testModelProvider(server, { workspace: pi, by: as }, context);
+	const model = { provider: id, model: ids.model("faux-1"), thinking: "off" };
+	const { workspace } = await server.host.root(
+		async (ctx) =>
+			makeWorkspace(
+				await ctx.get(Things, {}),
+				SessionWorkspace,
+				{
+					name: "Branches",
+					workspace: pi,
+					input: { model },
+					by: { kind: "person", person: as.person },
+				},
+				ctx,
+			),
+		context,
+	);
+	await page.open(`/w/${pi}/${workspace}`);
+	await b.settled("[data-message]");
+	const snap = async (name) => {
+		if (process.env.BRANCH_SHOT) await b.screenshot(`${process.env.BRANCH_SHOT}-${name}.png`);
+	};
+	const log = async () => {
+		console.log(await b.evaluate("document.body.innerText.slice(-1500)"), b.errors, server.errors);
+		await snap("failed");
+	};
+	const wait = async (js) => {
+		try {
+			await b.wait(
+				`(${js}) || !!document.querySelector('[data-branch-page] [role=alert], [data-composer-field] [role=alert]')`,
+			);
+			assert.ok(await b.evaluate(`Boolean(${js})`), js);
+		} catch (err) {
+			await log();
+			throw err;
+		}
+	};
+	const answer = async (words) =>
+		wait(`Array.from(document.querySelectorAll('${final}')).at(-1)?.textContent.includes('${words}')`);
+	const send = async (value, expect) => {
+		await b.type("[data-main-foot] [data-message]", value);
+		await b.click("[data-main-foot] [data-composer-send]");
+		if (expect) await answer(expect);
+	};
+	const click = async (selector) => {
+		try {
+			await b.click(selector);
+		} catch (err) {
+			await log();
+			throw err;
+		}
+	};
+	const action = async (i, type) => {
+		await wait(`document.querySelectorAll('[data-branch-${type}]').length>${i}`);
+		await b.evaluate(`document.querySelectorAll('[data-branch-${type}]')[${i}].click()`);
+	};
+	const edit = async (i, old, extra, expect) => {
+		await action(i, "edit");
+		await wait(`document.querySelector('[data-branch-page="edit"] [data-message]')?.textContent.includes('${old}')`);
+		await b.settled("[data-branch-save]");
+		await snap("editor");
+		assert.equal(
+			await b.evaluate(`document.querySelector('[data-branch-page="edit"] [data-message]').textContent`),
+			old,
+		);
+		await b.evaluate(
+			`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();const sel=window.getSelection();sel.selectAllChildren(el);sel.collapseToEnd()}`,
+		);
+		await b.call("Input.insertText", { text: extra });
+		await click("[data-branch-save]");
+		await answer(expect);
+	};
+	await wait(`!!document.querySelector('[data-branch-tree]')`);
+	return {
+		b,
+		workspace,
+		target: { session: sessionOf(workspace), conversation: ROOT_CONVERSATION },
+		server,
+		as,
+		snap,
+		log,
+		wait,
+		answer,
+		send,
+		click,
+		action,
+		edit,
+	};
+}
+
+test("中间消息分叉，保留旧对话、原草稿和工具结果，刷新后切换", async (t) => {
+	const { b, server, send, edit, click, answer, snap, wait } = await session(t);
+	await send("alpha", "see alpha");
+	await send("beta", "see alpha|beta");
+	await send("omega", "see alpha|beta|omega");
+	await b.type("[data-main-foot] [data-message]", "unsent");
+	await snap("origin");
+	await edit(1, "beta", "X", "see alpha|betaX; tools=1; saved=true; answers=2");
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await snap("branch");
+	await b.reload();
+	await answer("see alpha|betaX;");
+	await click("[data-branch-prev]:enabled");
+	await answer("see alpha|beta|omega;");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent.includes('unsent')`);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll("[data-branch-target]").length===2`);
+	await b.settled("[data-branch-target]");
+	await snap("tree");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("手机上撤回正在回答的第一条消息，恢复到草稿并重新发送", async (t) => {
+	const { b, server, send, wait, click, snap, answer } = await session(t);
+	await b.size(PHONE);
+	await send("wait");
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	await click("[data-branch-recall]");
+	await b.settled("[data-branch-confirm]");
+	await snap("phone");
+	await click("[data-branch-confirm]");
+	await wait(
+		`document.querySelector('[data-main-foot] [data-message]')?.textContent==='wait' && !document.querySelector('[data-transcript-user]')`,
+	);
+	await snap("recalled");
+	await send("X", "see waitX; tools=0");
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await snap("phone-answer");
+	await click("[data-branch-prev]");
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')`);
+	assert.equal(await b.evaluate(`document.querySelectorAll('${final}').length`), 0);
+	await click("[data-branch-next]");
+	await answer("see waitX;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("第一条反复编辑，同级、嵌套和继承位置的分支都能打开", async (t) => {
+	const { b, server, send, edit, click, answer, snap, wait, action } = await session(t);
+	await send("first", "see first;");
+	await send("second", "see first|second;");
+	await edit(0, "first", "A", "see firstA; tools=0; saved=false; answers=0");
+	await edit(0, "firstA", "B", "see firstAB;");
+	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('3 / 3')`);
+	await send("follow", "see firstAB|follow;");
+	await edit(1, "follow", "up", "see firstAB|followup;");
+	await wait(`document.querySelectorAll('[data-branch-prev]').length===2`);
+	await action(0, "edit");
+	await click("[data-branch-cancel]");
+	await wait(`!document.querySelector('[data-branch-page]')`);
+	await edit(0, "firstAB", "C", "see firstABC;");
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===5`);
+	await b.settled("[data-branch-target]");
+	await snap("nested");
+	await b.evaluate(
+		`Array.from(document.querySelectorAll('[data-branch-target]')).find(el=>el.textContent.includes('followup')).click()`,
+	);
+	await answer("see firstAB|followup;");
+	await click("[data-branch-prev]");
+	await answer("see firstA;");
+	await click("[data-branch-prev]");
+	await answer("see first|second;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("其他成员不能修改原作者的消息，多端同时点击只分一次，服务重启后分支仍可读取", async (t) => {
+	const { server, as, b, target, workspace, send, wait, click, answer } = await session(t);
+	await send("one", "see one;");
+	await send("two", "see one|two;");
+	const viewer = await person(server, { name: "Reader", in: [workspace], role: "viewer" }, context);
+	const guest = await server.client(viewer, context);
+	await guest.root(async (ctx) => {
+		const read = withTicks(await ctx.get(AgentConversation, target), "read");
+		assert.ok(read);
+		assert.equal(withTicks(await ctx.get(Branches, target), "configure"), undefined);
+	}, context);
+	const client = await server.client(as, context);
+	const entry = await client.root(async (ctx) => {
+		const read = withTicks(await ctx.get(AgentConversation, target), "read");
+		const view = await until(read.view, (v) => v?.entries.length >= 4, ctx);
+		return view.entries.filter((e) => e.kind === "pi.harness.input").at(-1).id;
+	}, context);
+	const attempt = { kind: "fork", entry };
+	const editor = await person(server, { name: "Editor", in: [workspace], role: "editor" }, context);
+	const other = await server.client(editor, context);
+	await other.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		assert.ok(api);
+		await assert.rejects(api.original({ entry }, ctx));
+		await assert.rejects(api.prepare(attempt, ctx));
+		assert.deepEqual(await api.list({}, ctx), []);
+	}, context);
+	const second = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		await second.root(async (c) => {
+			const another = withTicks(await c.get(Branches, target), "configure");
+			const results = await Promise.all([api.prepare(attempt, ctx), another.prepare(attempt, c)]);
+			assert.deepEqual(results.map((r) => r.status).sort(), ["busy", "ready"]);
+			await api.unlock({ ticket: results.find((r) => r.status === "ready").ticket }, ctx);
+		}, context);
+		const rows = await api.list({}, ctx);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].original, entry);
+		assert.equal(rows[0].replacement, 0);
+	}, context);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===2`);
+	await click("[data-branch-target]:enabled");
+	await wait(
+		`document.querySelectorAll('[data-branch-actions]').length===1 && !document.querySelector('[data-branch-page]')`,
+	);
+	await send("three", "see one|three;");
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		assert.equal((await api.prepare(attempt, ctx)).status, "stale");
+	}, context);
+	await click("[data-branch-prev]:enabled");
+	await answer("see one|two;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+	const restarted = await server.restart(context);
+	try {
+		const connection = await restarted.client(as, context);
+		await connection.root(async (ctx) => {
+			const api = withTicks(await ctx.get(Branches, target), "configure");
+			const edges = await api.list({}, ctx);
+			assert.equal(edges.length, 1);
+			assert.equal(edges[0].after, "three");
+			const visit = await api.prepare({ kind: "visit", target: edges[0].child }, ctx);
+			assert.equal(visit.status, "ready");
+			const feed = withTicks(await ctx.get(AgentConversation, { ...target, conversation: visit.target }), "read");
+			const entries = await feed.entries({ limit: 20 }, ctx);
+			assert.equal(entries.items.filter((e) => ["pi.harness.input", "pi.assistant"].includes(e.kind)).length, 4);
+			assert.ok(JSON.stringify(entries).includes("see one|three;"));
+			assert.ok(!JSON.stringify(entries).includes("see one|two;"));
+		}, context);
+		assert.deepEqual(restarted.errors, []);
+	} finally {
+		await restarted.close(context);
+	}
+});
+
+test("提及保留身份，编辑取消不改历史，换模型后进入原分支实际使用所选模型", async (t) => {
+	const { server, as, b, target, send, click, answer, action, wait } = await session(t);
+	const client = await server.client(as, context);
+	const parts = [
+		"hi ",
+		{ kind: "mention", type: "pi.mentions.party", subject: { kind: "person", person: as.person }, label: "Tester" },
+		" world",
+	];
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		await sender.submit({ parts, whenBusy: "steer", requestId: "mentions" }, ctx);
+	}, context);
+	await answer("see hi @Tester world;");
+	await action(0, "edit");
+	await click("[data-branch-cancel]");
+	await wait(`!document.querySelector('[data-branch-page]')`);
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		assert.deepEqual(await api.list({}, ctx), []);
+	}, context);
+	await action(0, "edit");
+	await click("[data-branch-save]");
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await answer("see hi @Tester world;");
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		const [edge] = await api.list({}, ctx);
+		const fork = withTicks(await ctx.get(Branches, { ...target, conversation: edge.child }), "configure");
+		assert.deepEqual((await fork.original({ entry: edge.replacement }, ctx)).parts, parts);
+		await click("[data-providers-model-trigger]");
+		await click('[data-providers-model="faux-thinking"]');
+		const feed = withTicks(await ctx.get(AgentConversation, { ...target, conversation: edge.child }), "read");
+		await until(feed.view, (v) => v?.docs["pi.agent"]?.model?.modelId === "faux-thinking", ctx);
+	}, context);
+	await click("[data-branch-prev]");
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')`);
+	await send("back", "world|back;");
+	assert.ok(
+		(await b.evaluate(`Array.from(document.querySelectorAll('${final}')).at(-1).textContent`)).includes(
+			"model=faux-thinking",
+		),
+	);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("与聊天宽度、一键继续、定时发送共存", { skip: !process.env.BRANCH_COMPANIONS }, async (t) => {
+	const { b, server, send, edit, click, answer, wait, snap } = await session(t);
+	await b.size({ ...DESKTOP, width: 2800 });
+	await wait(`!!document.querySelector('[data-wakeup-clock]')`);
+	await send("interrupt");
+	await click("[data-continue-run]");
+	await answer("see interrupt;");
+	await edit(0, "interrupt", "ed", "see interrupted;");
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await snap("wide");
+	const actions = await b.box("[data-branch-actions]");
+	const message = await b.box("[data-transcript-user]");
+	assert.ok(actions.y >= message.y + message.height - 1);
+	assert.ok(actions.width > 900);
+	await click("[data-branch-prev]");
+	await answer("see interrupt;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("编辑从祖先继承的中间消息，撤回后保留旧分支和独立草稿", async (t) => {
+	const { b, server, send, edit, action, wait, answer, click } = await session(t);
+	await send("root", "see root;");
+	await send("middle", "see root|middle;");
+	await send("last", "see root|middle|last;");
+	await edit(2, "last", "A", "see root|middle|lastA;");
+	await edit(1, "middle", "B", "see root|middleB; tools=0; saved=false; answers=1");
+	await b.type("[data-main-foot] [data-message]", "private draft");
+	await action(1, "recall");
+	await click("[data-branch-confirm]");
+	const text = `document.querySelector('[data-main-foot] [data-message]')?.textContent`;
+	await wait(`${text}==='middleB'`);
+	await b.reload();
+	await wait(`${text}==='middleB'`);
+	await wait(`document.querySelectorAll('[data-transcript-user]').length===1`);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===4`);
+	await b.evaluate(
+		`Array.from(document.querySelectorAll('[data-branch-target]')).find(el=>el.textContent.endsWith('middleB')).click()`,
+	);
+	await answer("see root|middleB;");
+	await wait(`${text}==='private draft'`);
+	await click("[data-branch-next]");
+	await wait(`${text}==='middleB'`);
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await answer("see root|middle|last;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("历史分页后能改最早一屏的消息，不携带之后的聊天内容", async (t) => {
+	const { b, server, as, target, send, wait, edit, click } = await session(t);
+	await send("head", "see head;");
+	await send("before", "see head|before;");
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		for (let i = 0; i < 56; i++)
+			await sender.submit(
+				{ parts: [`later ${i}`], to: "people", whenBusy: "steer", requestId: `history-${i}` },
+				ctx,
+			);
+	}, context);
+	await b.reload();
+	await b.settled("[data-branch-tree]");
+	await wait(`!!document.querySelector('[data-branch-actions]')`);
+	await b.evaluate(`document.querySelector('[data-transcript-scroller]').scrollTop=0`);
+	await wait(
+		`!!document.querySelector('[data-transcript-load-earlier]')||document.body.innerText.includes('see head;')`,
+	);
+	if (await b.evaluate(`!!document.querySelector('[data-transcript-load-earlier]')`))
+		await click("[data-transcript-load-earlier]");
+	await wait(`document.querySelectorAll('[data-branch-actions]').length===58`);
+	await edit(1, "before", "Z", "see head|beforeZ; tools=0; saved=false; answers=1");
+	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 2);
+	await click("[data-branch-prev]:enabled");
+	await wait(`document.body.innerText.includes('later 55')`);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("手机上入口收进更多菜单后仍可打开分支树，弹出键盘时可编辑并发送", async (t) => {
+	const extra = join(dir, "aaa-controls");
+	await mkdir(extra);
+	await writeFile(
+		join(extra, "plugin.json"),
+		JSON.stringify({
+			name: "aaa.controls",
+			version: "1.0.0",
+			title: "Controls",
+			description: "两个测试按钮",
+			requires: ["pi.transcript"],
+		}),
+	);
+	await writeFile(
+		join(extra, "web.tsx"),
+		`import {defineFacet,plugin} from "@earendil-works/pi-roam/v1";
+import {composerPart} from "@earendil-works/pi-roam/v1/web/transcript";
+const controls=plugin("aaa.controls");
+export default defineFacet((_,self)=>{for(const id of ["first","second"])composerPart(self,{slot:"controls",part:controls.id(id),component:()=> <button type="button">+</button>});});`,
+	);
+	const { b, server, send, click, wait, answer, snap } = await session(t, [extra, plugin]);
+	await b.size(PHONE);
+	await wait(
+		`!document.querySelector('[data-branch-tree]') && !!document.querySelector('[data-composer-field] [data-composer-more]')`,
+	);
+	await send("wait");
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	await click("[data-branch-edit]");
+	const field = '[data-branch-page="edit"] [data-message]';
+	await b.settled(field);
+	await b.evaluate(
+		`{const el=document.querySelector('${field}');el.focus();window.getSelection().selectAllChildren(el);}`,
+	);
+	await b.call("Input.insertText", { text: "ready" });
+	await b.size({ ...PHONE, height: 495 });
+	await wait(`!!document.querySelector('[data-branch-page] [data-keyboard-up] [data-message]:focus')`);
+	await b.settled("[data-branch-save]");
+
+	const save = await b.box("[data-branch-save]");
+	await snap("keyboard");
+	assert.ok(save.height > 10 && save.y >= 0 && save.y + save.height <= 495, JSON.stringify(save));
+	await click("[data-branch-save]");
+	await answer("see ready;");
+	await b.size(PHONE);
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await click("[data-composer-field] [data-composer-more]");
+	await click("[data-composer-more-popup] [data-branch-tree]");
+	await b.settled('[data-branch-page="tree"]');
+	await wait(
+		`!document.querySelector('[data-composer-more-popup]')&&document.querySelectorAll('[data-branch-target]').length===2`,
+	);
+	await snap("overflow");
+	await click("[data-branch-target]:enabled");
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')`);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("分支切换已提交但响应丢失时只恢复编辑稿，不自动重发", async (t) => {
+	const dropped = join(dir, "lost-response");
+	await cp(plugin, dropped, { recursive: true });
+	// 仅在隔离实例的插件副本里模拟服务器完成切换后，页面收不到确认。
+	const file = join(dropped, "web.tsx");
+	const src = await readFile(file, "utf8");
+	assert.match(src, /resolve\(true\);/);
+	await writeFile(file, src.replace("resolve(true);", 'throw new Error("unavailable");'));
+	const { b, server, send, action, click, wait } = await session(t, [dropped]);
+	await send("original", "see original;");
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await b.evaluate(
+		`{const el=document.querySelector('[data-branch-page] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
+	);
+	await b.call("Input.insertText", { text: "amended" });
+	await click("[data-branch-save]");
+	await b.wait(
+		`document.querySelector('[data-main-foot] [data-message]')?.textContent==='amended' && document.querySelector('[data-branch-notice]')?.textContent.includes('重发未确认')`,
+	);
+	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 0);
+	await b.reload();
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='amended'`);
+	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 0);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("撤回后先收到插件提醒和其他成员发言，版本箭头对成员可见，编辑权限只给作者", async (t) => {
+	const { server, workspace, target, as, send, click, wait, b, answer } = await session(t);
+	await send("old", "see old;");
+	await click("[data-branch-recall]");
+	await click("[data-branch-confirm]");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='old'`);
+	const client = await server.client(as, context);
+	const child = await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		return (await api.list({}, ctx))[0].child;
+	}, context);
+	await server.host.root(async (ctx) => {
+		const control = await ctx.get(SessionControl, { session: target.session });
+		await control.send(
+			{
+				conversation: child,
+				author: { kind: "plugin", plugin: "posvdm.branches", name: "Notice" },
+				requestId: "notice",
+				text: "notice",
+			},
+			ctx,
+		);
+	}, context);
+	await answer("see notice;");
+	const other = await server.client(
+		await person(server, { name: "Editor", in: [workspace], role: "editor" }, context),
+		context,
+	);
+	await other.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, { ...target, conversation: child }), "send");
+		await sender.submit({ parts: ["guest"], to: "agent", whenBusy: "steer", requestId: "other" }, ctx);
+	}, context);
+	await answer("see notice|guest;");
+	await wait(`!!document.querySelector('[data-branch-other] [data-branch-prev]:enabled')`);
+	assert.equal(await b.evaluate('document.querySelectorAll("[data-branch-edit],[data-branch-recall]").length'), 0);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelector('[data-branch-target][aria-current="true"]')?.textContent.includes('guest')`);
+	await click("[data-branch-target]:enabled");
+	await answer("see old;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("聊天摘要在分叉前明确提示，撤回成员聊天后提醒核对收件人", async (t) => {
+	const { b, server, target, as, send, click, wait, action, answer } = await session(t);
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		await sender.submit({ parts: ["port8080"], to: "people", whenBusy: "steer", requestId: "chat" }, ctx);
+	}, context);
+	await send("go", "chat=true");
+	await action(1, "edit");
+	await wait(`!!document.querySelector('[data-branch-chat]')`);
+	await click("[data-branch-save]");
+	await answer("see go;");
+	await answer("chat=false");
+	await action(0, "recall");
+	await click("[data-branch-confirm]");
+	await wait(
+		`document.querySelector('[data-main-foot] [data-message]')?.textContent==='port8080'&&document.querySelector('[data-branch-notice]')?.textContent.includes('会话成员')`,
+	);
+	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 0);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("从压缩前后分别编辑，仅包含分叉位置之前的摘要", async (t) => {
+	const { b, server, target, as, send, edit, answer } = await session(t);
+	await send("start", "see start;");
+	await send("second", "see start|second;");
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(AgentConversation, target), "configure");
+		await api.compact({ instructions: "BRANCH_TEST_COMPACT" }, ctx);
+	}, context);
+	await send("third", "summary=true");
+	await edit(2, "third", "X", "thirdX;");
+	await answer("summary=true");
+	await edit(1, "second", "Y", "see start|secondY; tools=0; saved=false; answers=1");
+	await answer("summary=false");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("原分支在后台收到请求后仍能切回停止，通知不改变同一条消息的版本分组", async (t) => {
+	const { server, as, target, send, b, wait, click, edit, answer } = await session(t);
+	await send("initial", "see initial;");
+	await click("[data-branch-recall]");
+	await click("[data-branch-confirm]");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='initial'`);
+	const client = await server.client(as, context);
+	const child = await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		return (await api.list({}, ctx))[0].child;
+	}, context);
+	await server.host.root(async (ctx) => {
+		const control = await ctx.get(SessionControl, { session: target.session });
+		const author = { kind: "plugin", plugin: "posvdm.branches", name: "Notice" };
+		await control.send({ conversation: child, author, requestId: "notice", text: "notice" }, ctx);
+		await control.send({ conversation: target.conversation, author, requestId: "background", text: "wait" }, ctx);
+	}, context);
+	await answer("see notice;");
+	await send("X", "see notice|initialX;");
+	await edit(0, "initialX", "Y", "see notice|initialXY;");
+	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('3 / 3')`);
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await wait(
+		`!!document.querySelector('[data-composer-stop]')&&!!document.querySelector('[data-branch-next]:enabled')`,
+	);
+	await click("[data-branch-next]");
+	await click("[data-branch-confirm]");
+	await answer("see notice|initialX;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("撤回后先通过小组件发送，输入框的第一条消息自动显示版本箭头", async (t) => {
+	const { server, as, target, send, b, wait, click, answer } = await session(t);
+	await send("old", "see old;");
+	await click("[data-branch-recall]");
+	await click("[data-branch-confirm]");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='old'`);
+	await server.host.root(async (ctx) => {
+		const control = await ctx.get(SessionControl, { session: target.session });
+		await control.send(
+			{
+				author: { kind: "person", person: as.person, name: "Tester" },
+				requestId: "widget",
+				text: "widget",
+				entry: {
+					kind: "pi.html-widgets.send",
+					data: { widget: crypto.randomUUID(), name: "Form", version: 1, json: "{}" },
+				},
+			},
+			ctx,
+		);
+	}, context);
+	await answer("see widget;");
+	await b.settled("[data-transcript-drawn]");
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-branch-edit]').length`), 0);
+	await send("X", "see widget|oldX;");
+	await b.wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	await click("[data-branch-prev]:enabled");
+	await answer("see old;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});

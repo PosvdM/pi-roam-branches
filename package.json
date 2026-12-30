@@ -1,0 +1,53 @@
+{
+	"name": "pi-roam-branches",
+	"version": "0.1.0",
+	"description": "从自己发过的消息创建对话分支，编辑重发或撤回，随时切回原分支。",
+	"keywords": [
+		"pi-roam-plugin",
+		"pi-roam",
+		"branches",
+		"会话分支"
+	],
+	"license": "AGPL-3.0-or-later",
+	"type": "module",
+	"exports": {
+		"./contract": "./contract.ts"
+	},
+	"files": [
+		"plugin.json",
+		"plugin.ts",
+		"contract.ts",
+		"tree.ts",
+		"rows.tsx",
+		"worker.ts",
+		"web.tsx",
+		"web.module.css",
+		"tsconfig.json",
+		"docs/maintenance.md",
+		"CHANGELOG.md"
+	],
+	"engines": {
+		"node": ">=26.15.1"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-roam": "^1.12.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.3.5",
+		"@earendil-works/pi-roam": "1.12.0",
+		"@types/node": "22.19.19",
+		"typescript": "7.0.2"
+	},
+	"scripts": {
+		"check": "tsc -p . && biome check --error-on-warnings . && node --import ./test/links.mjs node_modules/@earendil-works/pi-roam/dist/pi-roam.js plugin check .",
+		"test": "node --import ./test/links.mjs --import @earendil-works/pi-roam/v1/testing/register --test --test-timeout=120000 --test-force-exit test/branches.test.mjs"
+	},
+	"homepage": "https://github.com/PosvdM/pi-roam-branches#readme",
+	"bugs": {
+		"url": "https://github.com/PosvdM/pi-roam-branches/issues"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/PosvdM/pi-roam-branches.git"
+	}
+}
