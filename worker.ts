@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-roam/v1/harness";
 import { ChatEntry, ROOT_MAIN, type SendPart } from "@earendil-works/pi-roam/v1/sessions";
 import {
+	AgentDoc,
 	admitBySessionAccess,
 	type ConversationId,
 	type Cursor,
@@ -26,6 +27,7 @@ import {
 	defineDoc,
 	type EntryId,
 	type EntryRecord,
+	InboxDoc,
 	LiveDoc,
 	type Tx,
 } from "@earendil-works/pi-roam/v1/worker";
@@ -72,50 +74,101 @@ function original(entry: EntryRecord | undefined, person: PersonId): Message {
 	if (cursor < text.length) parts.push(text.slice(cursor));
 	return { parts, to, chat: inputChat(entry) !== undefined };
 }
+function answered(entry: EntryRecord) {
+	const msg = entry.model?.[0];
+	if (
+		entry.kind !== "pi.assistant" ||
+		msg?.role !== "assistant" ||
+		msg.stopReason === "aborted" ||
+		msg.stopReason === "error"
+	)
+		return false;
+	return (
+		!msg.content.some((part) => part.type === "toolCall") &&
+		msg.content.some((part) => part.type === "text" && part.text.trim())
+	);
+}
 function preview(entry: EntryRecord | undefined) {
-	const text = entry && words(entry)?.text;
-	return text ? Array.from(text.slice(0, 240).replace(/\s+/g, " ").trim()).slice(0, 64).join("") : "";
+	const msg = entry?.model?.[0];
+	const text =
+		msg?.role === "assistant" ? msg.content.find((part) => part.type === "text")?.text : entry && words(entry)?.text;
+	if (!text) return "";
+	const start = text.slice(0, 240).trim();
+	const plain = msg?.role === "assistant" ? start.replace(/^#{1,6}\s+/, "").replace(/\*\*|`/g, "") : start;
+	return Array.from(plain.replace(/\s+/g, " ")).slice(0, 64).join("");
 }
 async function at(tx: Tx, key: ConversationKey, id: number) {
 	const bound = id as EntryId;
 	return (await tx.scanEntries({ conversationId: conversationId(key), minEntryId: bound, maxEntryId: bound }, 1))
 		.items[0];
 }
-// 撤回后，子代理回报、定时提醒或压缩标记可能先于成员的第一条发言写入。
-async function firstMessage(tx: Tx, link: Link): Promise<EntryRecord | undefined> {
-	const query = {
-		conversationId: conversationId(link.child),
-		minEntryId: (link.anchor + 1) as EntryId,
-		order: "ascending" as const,
-	};
+async function* history(tx: Tx, id: ConversationId, from?: number, forward = false) {
+	const query = forward
+		? { conversationId: id, minEntryId: from as EntryId, order: "ascending" as const }
+		: { conversationId: id, ...(from === undefined ? {} : { maxEntryId: from as EntryId }) };
 	let cursor: Cursor | undefined;
 	do {
-		const page = await tx.scanEntries(query, cursor ? 32 : 1, cursor);
-		const found = page.items.find((e) => words(e)?.author?.kind === "person");
-		if (found) return found;
+		const page = await tx.scanEntries(query, cursor ? 32 : 4, cursor);
+		yield* page.items;
 		cursor = page.next;
 	} while (cursor);
-	return undefined;
+}
+// 只重答本人直接发给 Pi 的问题。聊天行不进入模型；遇到另一轮、插件或他人的输入不能越过去。
+async function question(tx: Tx, id: ConversationId, answer: number, person: PersonId) {
+	let tools = false;
+	let first = true;
+	for await (const entry of history(tx, id, answer)) {
+		if (first) {
+			if (entry.id !== answer || !answered(entry)) return;
+			first = false;
+			continue;
+		}
+		const msg = entry.model?.[0];
+		if (msg?.role === "user") {
+			const author = inputAuthor(entry);
+			if (entry.kind === INPUT_ENTRY && author?.kind === "person" && author.person === person)
+				return { input: entry, tools };
+			return;
+		}
+		if (answered(entry) || entry.kind === "pi.reset") return;
+		if (msg?.role === "toolResult" || (msg?.role === "assistant" && msg.content.some((p) => p.type === "toolCall")))
+			tools = true;
+	}
+}
+// 撤回后可能先有通知。重答如果没有完成，绝不能把下一条问题的回答认成这个版本。
+async function replacement(tx: Tx, link: Link, answer: boolean): Promise<EntryRecord | undefined> {
+	for await (const entry of history(tx, conversationId(link.child), link.anchor + 1, true)) {
+		if (!answer) {
+			if (words(entry)?.author?.kind === "person") return entry;
+		} else {
+			if (entry.model?.[0]?.role === "user" || entry.kind === "pi.reset") return;
+			if (answered(entry)) return entry;
+		}
+	}
 }
 async function list(tx: Tx, links: readonly Link[]) {
 	const rows: Edge[] = [];
-	const previews = new Map<number, string>();
+	const previews = new Map<number, { before: string; answer: boolean }>();
 	for (const link of links) {
 		const { base, child, anchor, original } = link;
-		let before = previews.get(original);
-		if (before === undefined) {
-			before = preview(await at(tx, base, original));
-			previews.set(original, before);
+		let info = previews.get(original);
+		if (!info) {
+			const initial = await at(tx, base, original);
+			const answer = initial?.kind === "pi.assistant";
+			info = { before: preview(answer ? await at(tx, base, anchor) : initial), answer };
+			previews.set(original, info);
 		}
-		const next = await firstMessage(tx, link);
-		rows.push({ base, child, anchor, original, before, after: preview(next), replacement: next?.id ?? 0 });
+		const next = await replacement(tx, link, info.answer);
+		rows.push({ base, child, anchor, original, ...info, after: preview(next), replacement: next?.id ?? 0 });
 	}
 	return rows;
 }
 
 export default defineFacet((host) => {
 	// 一个会话进程服务所有设备。创建和服务器的 setMain 分两步，用短期占位避免两次点击交错。
-	let pending: { from: ConversationKey; ticket: string; until: number } | undefined;
+	let pending:
+		| { from: ConversationKey; ticket: string; until: number; retry?: { target: ConversationKey; person: PersonId } }
+		| undefined;
 	host.serve(
 		Branches,
 		({ conversation }, principal, _admitted, self) => {
@@ -133,7 +186,33 @@ export default defineFacet((host) => {
 				const state = settings.value;
 				return state?.known && !state.ended && state.main === conversation ? state : undefined;
 			};
+			const waitForMain = async (ctx: Context) => {
+				if (!current())
+					await until(
+						settings,
+						(s) => !!s && (s.ended || (s.known && s.main === conversation)),
+						withAbortSignal(AbortSignal.timeout(5000), ctx),
+					);
+			};
 			return {
+				last: async (_args, ctx) => {
+					const { open, person } = await get(ctx);
+					return open.durable.commit(async (tx) => {
+						for await (const entry of history(tx, id)) {
+							const author = words(entry)?.author;
+							if (author?.kind === "person" && author.person === person) return entry.id;
+						}
+						return 0;
+					}, ctx);
+				},
+				targets: async ({ entries }, ctx) => {
+					const { open, person } = await get(ctx);
+					return open.durable.commit(async (tx) => {
+						const result: number[] = [];
+						for (const answer of entries) if (await question(tx, id, answer, person)) result.push(answer);
+						return result;
+					}, ctx);
+				},
 				list: async (_args, ctx) => {
 					const { open } = await get(ctx);
 					const ledger = await open.durable.snapshot(Ledger, ctx);
@@ -156,8 +235,14 @@ export default defineFacet((host) => {
 							const record = await tx.conversation(id);
 							if (!record || record.owner) return "stale" as const;
 							const ledger = await tx.doc(Ledger);
-							const entry = move.kind === "fork" ? await at(tx, conversation, move.entry) : undefined;
+							const entry = move.kind !== "visit" ? await at(tx, conversation, move.entry) : undefined;
 							if (move.kind === "fork") owned(entry, person);
+							const retry = move.kind === "regenerate" ? await question(tx, id, move.entry, person) : undefined;
+							if (move.kind === "regenerate") {
+								if (!retry) throw forbidden("只能重新生成 Pi 对自己消息的回答");
+								if (!move.confirmed && (retry.tools || (await tx.doc(LiveDoc, id)).run))
+									return "confirm" as const;
+							}
 							if ((await tx.doc(LiveDoc, id)).run) return "running" as const;
 							const state = current();
 							if (!state || pending?.ticket !== ticket || open.closing) return "stale" as const;
@@ -179,14 +264,23 @@ export default defineFacet((host) => {
 								await applyChoice(target.id);
 								return key;
 							}
-							const previous = (
-								await tx.scanEntries({ conversationId: id, maxEntryId: (move.entry - 1) as EntryId }, 1)
-							).items[0];
+							// 重答保留原问题本身及当时的提及快照、聊天摘要，编辑则从问题之前分叉。
+							const previous =
+								retry?.input ??
+								(await tx.scanEntries({ conversationId: id, maxEntryId: (move.entry - 1) as EntryId }, 1))
+									.items[0];
 							const anchor = previous?.id ?? 0;
 							// 变体前可能夹有通知。保留实际分叉点，版本仍按最初那条消息归组。
 							const source = conversationKey(entry!.conversationId);
 							const parent = ledger.links.find((e) => e.child === source);
-							const point = parent && (await firstMessage(tx, parent))?.id === move.entry ? parent : undefined;
+							const parentIsAnswer =
+								parent && (await at(tx, parent.base, parent.original))?.kind === "pi.assistant";
+							const point =
+								parent &&
+								parentIsAnswer === !!retry &&
+								(await replacement(tx, parent, !!retry))?.id === move.entry
+									? parent
+									: undefined;
 							const base = point?.base ?? source;
 							const original = point?.original ?? move.entry;
 							const options = { ownership: { kind: "ownerless" } } as const;
@@ -198,9 +292,11 @@ export default defineFacet((host) => {
 							ledger.links.push({ base, child, anchor, original });
 							return child;
 						}, ctx);
+						if (result === "confirm") return { status: "confirm" };
 						if (result === "running") return { status: "running" };
 						if (result === "stale") return { status: "stale" };
 						if (!current() || pending?.ticket !== ticket) return { status: "stale" };
+						if (move.kind === "regenerate") pending.retry = { target: result, person };
 						prepared = true;
 						return { status: "ready", target: result, ticket };
 					} finally {
@@ -211,15 +307,48 @@ export default defineFacet((host) => {
 					if (pending?.ticket === ticket) pending = undefined;
 					return null;
 				},
+				// 只有持有 Send 权限的原作者可在已确认切换的空分支启动一次。切换失败、过期或页面刷新时不补发。
+				start: async ({ ticket }, ctx) => {
+					const { open, person } = await get(ctx, true);
+					const valid = () =>
+						pending?.ticket === ticket &&
+						pending.until > Date.now() &&
+						pending.retry?.target === conversation &&
+						pending.retry.person === person;
+					if (!valid()) return false;
+					await waitForMain(ctx);
+					const chat = await open.durable.conversation(id, ctx);
+					if (!chat) return false;
+					return chat.commit(async (tx) => {
+						const link = (await tx.doc(Ledger)).links.find((e) => e.child === conversation);
+						if (
+							!link ||
+							(await tx.latestEntryId(id)) !== link.anchor ||
+							(await tx.doc(LiveDoc, id)).run ||
+							(await tx.doc(InboxDoc, id)).items.length
+						)
+							return false;
+						const agent = await tx.doc(AgentDoc, id);
+						const state = current();
+						if (!state || !valid() || open.closing || state.conversations.get(conversation)?.archived)
+							return false;
+						const choice = state.conversations.get(conversation)?.model ?? state.model;
+						if (
+							!agent.model ||
+							(choice &&
+								(agent.model.provider !== choice.provider ||
+									agent.model.modelId !== choice.model ||
+									(agent.thinkingLevel ?? "off") !== choice.thinking))
+						)
+							return false;
+						pending = undefined;
+						await chat.admit(tx, { type: "continue", requestId: `posvdm.branches/${ticket}` });
+						return true;
+					}, ctx);
+				},
 				fresh: async (_args, ctx) => {
-					const { open } = await get(ctx);
-					if (!current())
-						await until(
-							settings,
-							(s) => !!s && (s.ended || (s.known && s.main === conversation)),
-							withAbortSignal(AbortSignal.timeout(5000), ctx),
-						);
-					await open.ready(ctx);
+					const { open } = await get(ctx, true);
+					await waitForMain(ctx);
 					return open.durable.commit(async (tx) => {
 						const link = (await tx.doc(Ledger)).links.find((e) => e.child === conversation);
 						return !!link && ((await tx.latestEntryId(id)) ?? 0) === link.anchor && !!current();

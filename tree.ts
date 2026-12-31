@@ -10,12 +10,15 @@ export function treeOf(edges: readonly Edge[]) {
 	const points = new Map<number, Version[]>();
 	const children = new Map<ConversationKey, Edge[]>();
 	for (const edge of edges) {
-		let group = points.get(edge.original);
-		if (!group) {
-			group = [{ entry: edge.original, key: edge.base }];
-			points.set(edge.original, group);
+		// 未启动或中断的重答仍可从列表打开，但不把它算成一份回答。
+		if (!edge.answer || edge.replacement) {
+			let group = points.get(edge.original);
+			if (!group) {
+				group = [{ entry: edge.original, key: edge.base }];
+				points.set(edge.original, group);
+			}
+			group.push({ entry: edge.replacement, key: edge.child });
 		}
-		group.push({ entry: edge.replacement, key: edge.child });
 		const list = children.get(edge.base) ?? [];
 		list.push(edge);
 		children.set(edge.base, list);

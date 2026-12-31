@@ -26,29 +26,40 @@ const Edge = obj({
 	anchor: int({ min: 0 }),
 	original: entry,
 	replacement: int({ min: 0 }),
+	answer: bool(),
 	before: str(),
 	after: str(),
 });
 export type Edge = Static<typeof Edge>;
-const Move = union([obj({ kind: lit("fork"), entry }), obj({ kind: lit("visit"), target: ConversationKey })]);
+const Move = union([
+	obj({ kind: lit("fork"), entry }),
+	obj({ kind: lit("visit"), target: ConversationKey }),
+	obj({ kind: lit("regenerate"), entry, confirmed: bool() }),
+]);
 export type Move = Static<typeof Move>;
 export const Branches = branches.remote("tree", {
-	version: 1,
+	version: 2,
 	params: { session: SessionId, conversation: ConversationKey },
 	hostAddress: ({ session }) => Session({ session }),
 	admission: obj({}),
 	methods: {
 		list: method(obj({}), arr(Edge)),
 		original: method(obj({ entry }), Message),
+		last: method(obj({}), int({ min: 0 })),
+		targets: method(obj({ entries: arr(entry, { max: 64 }) }), arr(entry)),
+		start: method(obj({ ticket: str() }), bool()),
 		prepare: method(
 			Move,
 			union([
 				obj({ status: lit("ready"), target: ConversationKey, ticket: str() }),
-				obj({ status: oneOf("running", "stale", "busy") }),
+				obj({ status: oneOf("running", "stale", "busy", "confirm") }),
 			]),
 		),
 		unlock: method(obj({ ticket: str() })),
 		fresh: method(obj({}), bool()),
 	},
-	ticks: { configure: { gives: ["list", "original", "prepare", "unlock", "fresh"] } },
+	ticks: {
+		configure: { gives: ["list", "original", "last", "targets", "prepare", "unlock", "fresh"] },
+		send: { gives: ["start"] },
+	},
 });
