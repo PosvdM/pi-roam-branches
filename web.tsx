@@ -197,29 +197,23 @@ function useIncoming(
 		if (!item) return;
 		box.delete(key);
 		if ("ticket" in item) {
-			if (item.remove) {
-				void overlap(async (ctx) => {
-					if (
-						!(await item.confirmed) ||
-						Date.now() > item.deadline ||
-						!(await api.finish({ ticket: item.ticket }, ctx))
-					)
-						throw new Error("未能确认删除，请核对分支列表。");
-				}).then((result) => {
-					if (result.kind === "failed") report(result.error);
-					refresh();
-				});
-				return;
-			}
-			void start(async (ctx) => {
-				if (
-					!(await item.confirmed) ||
-					Date.now() > item.deadline ||
-					!(await generate.start({ ticket: item.ticket }, ctx))
-				)
-					throw new Error("请核对当前分支、模型和消息。");
+			const params = { ticket: item.ticket };
+			const complete = item.remove ? overlap : start;
+			void complete(async (ctx) => {
+				try {
+					if ((await item.confirmed) && Date.now() <= item.deadline) {
+						const done = item.remove ? await api.finish(params, ctx) : await generate.start(params, ctx);
+						if (done) return;
+					}
+					throw new Error(item.remove ? "未能确认删除，请核对分支列表。" : "请核对当前分支、模型和消息。");
+				} catch (error) {
+					// 交接失败时释放本次占位，让用户能立即切回原分支。
+					await api.unlock(params, ctx).catch(() => {});
+					throw error;
+				}
 			}).then((result) => {
-				if (result.kind === "failed") report(`重新生成未确认。${result.error}`);
+				if (result.kind === "failed") report(item.remove ? result.error : `重新生成未确认。${result.error}`);
+				if (item.remove) refresh();
 			});
 			return;
 		}

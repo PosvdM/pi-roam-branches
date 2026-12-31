@@ -1098,3 +1098,38 @@ test("另一端删除非当前分支后，点击失效的版本箭头会刷新�
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
+
+test("删除交接期间旧分支收到新消息，取消删除后可以立即切回", async (t) => {
+	const delayed = join(dir, "remove-delayed");
+	await cp(plugin, delayed, { recursive: true });
+	const file = join(delayed, "web.tsx");
+	const source = await readFile(file, "utf8");
+	assert.match(source, /resolve\(true\);/);
+	await writeFile(file, source.replace("resolve(true);", `window.confirmSwitch = () => resolve(true);`));
+	const { b, server, target, send, click, wait, answer } = await session(t, [delayed]);
+	await send("initial", "see initial;");
+	await click("[data-branch-answer] [data-branch-remove]");
+	await click(erase);
+	await wait(
+		`!!window.confirmSwitch && !document.querySelector('${final}') && !!document.querySelector('[data-branch-tree]')`,
+	);
+	await server.host.root(async (ctx) => {
+		const control = await ctx.get(SessionControl, { session: target.session });
+		await control.send(
+			{
+				conversation: target.conversation,
+				author: { kind: "plugin", plugin: "posvdm.branches", name: "Notice" },
+				requestId: "background",
+				text: "note",
+			},
+			ctx,
+		);
+	}, context);
+	await b.evaluate(`window.confirmSwitch()`);
+	await b.wait(`document.querySelector('[data-branch-notice]')?.textContent.includes('未能确认删除')`);
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await answer("see initial|note;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
