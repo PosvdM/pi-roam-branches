@@ -14,6 +14,7 @@ export default defineFacet((_host, self) => {
 function provider() {
 	const faux = fauxProvider({ provider: FAUX_PROVIDER });
 	let retry = false;
+	let requests = 0;
 	return {
 		...faux.provider,
 		streamSimple(model, context, options) {
@@ -25,7 +26,10 @@ function provider() {
 				);
 			const tools = context.messages.filter((m) => m.role === "toolResult");
 			const outcome = () => {
-				if (all.includes("BRANCH_TEST_COMPACT")) return answer("TEST_SUMMARY");
+				if (all.includes("BRANCH_TEST_COMPACT") || all.includes("You are a context summarization assistant"))
+					return answer("TEST_SUMMARY");
+				if (words.at(-1) === "overflow" && ++requests === 2)
+					return answer("", { stopReason: "error", errorMessage: "prompt is too long" });
 				if (words.at(-1) === "interrupt" && !retry) {
 					retry = true;
 					return answer("", { stopReason: "error", errorMessage: "Interrupted" });

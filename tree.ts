@@ -1,40 +1,65 @@
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { ROOT_MAIN } from "@earendil-works/pi-roam/v1/sessions";
-import type { Edge } from "./contract.ts";
+import type { Catalog, Edge } from "./contract.ts";
 
 export type Version = { entry: number; key: ConversationKey };
-export type TreeRow = { key: ConversationKey; depth: number; edge?: Edge };
+export type TreeRow = { key: ConversationKey; depth: number; index: number; edge?: Edge };
 
-// 一条消息可能由多个后代分支继承。用消息编号识别当前版本，不能用当前分支编号。
-export function treeOf(edges: readonly Edge[]) {
+export function treeOf({ edges, hidden, root }: Catalog) {
+	const removed = new Set(hidden);
 	const points = new Map<number, Version[]>();
-	const children = new Map<ConversationKey, Edge[]>();
-	for (const edge of edges) {
-		let group = points.get(edge.original);
-		if (!group) {
-			group = [{ entry: edge.original, key: edge.base }];
-			points.set(edge.original, group);
+	const children = new Map<ConversationKey, TreeRow[]>();
+	const origins = new Map(edges.map((e) => [e.child, e]));
+	for (const [i, edge] of edges.entries()) {
+		if (!edge.answer || edge.replacement) {
+			let group = points.get(edge.original);
+			if (!group) {
+				group = [{ entry: edge.original, key: edge.base }];
+				points.set(edge.original, group);
+			}
+			group.push({ entry: edge.replacement, key: edge.child });
 		}
-		group.push({ entry: edge.replacement, key: edge.child });
 		const list = children.get(edge.base) ?? [];
-		list.push(edge);
+		list.push({ key: edge.child, depth: 0, index: i + 1, edge });
 		children.set(edge.base, list);
 	}
-	const versions = new Map<number, { group: Version[]; index: number }>();
-	for (const group of points.values())
-		group.forEach(({ entry }, index) => {
-			if (entry) versions.set(entry, { group, index });
-		});
 	const rows: TreeRow[] = [];
-	const stack: TreeRow[] = [{ key: ROOT_MAIN, depth: 0 }];
+	const deleted: TreeRow[] = [];
+	const stack: TreeRow[] = [{ key: ROOT_MAIN, depth: 0, index: 0 }];
 	while (stack.length) {
 		const row = stack.pop()!;
-		rows.push(row);
+		const gone = removed.has(row.key);
+		(gone ? deleted : rows).push(row);
 		const list = children.get(row.key) ?? [];
 		for (let n = list.length - 1; n >= 0; n--) {
-			const edge = list[n]!;
-			stack.push({ key: edge.child, depth: row.depth + 1, edge });
+			stack.push({ ...list[n]!, depth: row.depth + (gone ? 0 : 1) });
 		}
 	}
-	return { rows, versions };
+	// 删除一条分支不影响子分支继承的记录。沿实际分叉路径找仍含该记录的入口，不能用版本组的 base 推断。
+	function inherits(key: ConversationKey, version: Version) {
+		if (!version.entry) return false;
+		let edge = origins.get(key);
+		while (edge && edge.anchor >= version.entry) {
+			if (edge.parent === version.key) return true;
+			edge = origins.get(edge.parent);
+		}
+		return false;
+	}
+	const versions = new Map<number, { group: Version[]; index: number }>();
+	for (const all of points.values()) {
+		const group: Version[] = [];
+		for (const version of all) {
+			if (!removed.has(version.key)) group.push(version);
+			else {
+				const inherited = rows.find((r) => inherits(r.key, version));
+				if (inherited) group.push({ entry: version.entry, key: inherited.key });
+			}
+		}
+		if (group.length > 1)
+			group.forEach(({ entry }, index) => {
+				if (entry) versions.set(entry, { group, index });
+			});
+	}
+	const byKey = new Map([...rows, ...deleted].map((r) => [r.key, r]));
+	return { rows, versions, root, removed, deleted: hidden.map((key) => byKey.get(key)!).reverse() };
 }

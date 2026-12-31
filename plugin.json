@@ -1,8 +1,8 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "posvdm.branches",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"title": "会话分支",
-	"description": "从自己发过的消息创建对话分支，编辑重发或撤回，随时切回原分支。",
+	"description": "在主对话里原地编辑或撤回消息，重新生成回答，分别切换版本，删除或恢复分支。",
 	"requires": ["pi.harness", "pi.sessions", "pi.transcript"]
 }

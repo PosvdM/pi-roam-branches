@@ -125,9 +125,9 @@
 }
 
 /* 手机弹出键盘时，原生输入框会隐藏页脚。编辑框里的保存按钮仍需可用。 */
-.body[data-branch-page] .editor [data-keyboard-up]:has([data-composer-field]:focus-within) [data-composer-footer],
-.body[data-branch-page]
-	.editor
+.inline .editor[data-branch-page] [data-keyboard-up]:has([data-composer-field]:focus-within) [data-composer-footer],
+.inline
+	.editor[data-branch-page]
 	[data-keyboard-up]:has([data-composer-field]:focus-within)
 	[data-composer-footer]
 	> .buttons {
@@ -148,4 +148,93 @@
 }
 .warning[role="status"] {
 	color: var(--semantic-color-text-secondary);
+}
+
+[data-row-key]:has(> .inline) [data-transcript-user="own"] {
+	display: none;
+}
+[data-row-key]:has(> .inline) ~ [data-row-key] {
+	opacity: 0.55;
+}
+.inline {
+	min-inline-size: 0;
+	width: 100%;
+}
+.editor {
+	padding: 0;
+	margin: 0;
+	border: 0;
+	min-inline-size: 0;
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+	scroll-margin-block: 20px;
+}
+.editor p {
+	margin: 0;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+}
+.tools[data-branch-answer] {
+	align-self: center;
+	color: inherit;
+	white-space: nowrap;
+}
+.tools[data-branch-answer] button {
+	min-inline-size: var(--semantic-dimension-size-small);
+	min-block-size: var(--semantic-dimension-size-small);
+}
+@media (max-width: 48rem) {
+	[data-main-foot]:has([data-branch-editing]) > [data-composer] {
+		display: none;
+	}
+}
+/* 原生回答按钮的触控热区覆盖整个直接子元素。这里的子元素是一组按钮，让各按钮自己接收点击。 */
+.tools[data-branch-answer]::after {
+	pointer-events: none;
+}
+.tools[data-branch-answer] button:not(:disabled) {
+	opacity: 1;
+}
+.line {
+	display: flex;
+	align-items: center;
+	min-inline-size: 0;
+	gap: 4px;
+}
+.line > [data-branch-target],
+.line > span {
+	min-inline-size: 0;
+	flex: 1;
+}
+.line > [data-branch-trash] {
+	color: var(--semantic-color-text-secondary);
+	justify-content: center;
+	min-width: 38px;
+}
+.line [data-branch-trash]:hover:not(:disabled),
+.tools [data-branch-remove]:hover:not(:disabled) {
+	color: var(--semantic-color-text-negative);
+}
+.bin summary {
+	cursor: pointer;
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+	padding-block: 8px;
+}
+.bin .line {
+	padding: 8px;
+}
+.bin [data-branch-restore] {
+	flex: none;
+}
+@media (max-width: 25rem) {
+	.tools[data-branch-answer] button {
+		inline-size: 30px;
+	}
+	.tools[data-branch-answer] .versions {
+		margin: 0;
+	}
+	[data-transcript-answer-foot]:has(.tools) {
+		flex-wrap: wrap;
+	}
 }
