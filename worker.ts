@@ -423,14 +423,12 @@ export default defineFacet((host) => {
 								});
 							};
 							let visit = move.kind === "visit" ? move.target : undefined;
-							if (cut) {
-								if (!cut.previous) visit = cut.keys.filter((k) => k !== conversation).at(-1);
-								else {
-									const version = treeOf(await list(tx)).versions.get(cut.plan.entry);
-									if (version)
-										visit = (version.group[version.index - 1] ?? version.group[version.index + 1])?.key;
-								}
+							if (cut?.plan.entry) {
+								const version = treeOf(await list(tx)).versions.get(cut.plan.entry);
+								if (version)
+									visit = (version.group[version.index - 1] ?? version.group[version.index + 1])?.key;
 							}
+							if (cut && !visit && !cut.previous) visit = cut.keys.findLast((k) => k !== conversation);
 							if (visit) {
 								if (
 									visit === conversation ||

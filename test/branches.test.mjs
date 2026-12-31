@@ -791,14 +791,23 @@ test("空输入框上箭头原地编辑，Escape 不建分支，Enter 发送，�
 });
 
 test("手机长按可选编辑和撤回，普通重答不弹窗", async (t) => {
-	const { b, server, send, click, wait, snap } = await session(t);
+	const { b, server, as, target, send, click, wait, snap } = await session(t);
 	await b.size(PHONE);
 	await send("long press", "see long press;");
-	await b.settled('[data-transcript-user="own"]');
-	const held = async () => {
+	const client = await server.client(as, context);
+	const held = async (newMessage = false) => {
+		await wait(`!!document.querySelector('[data-branch-edit]:enabled')`);
+		await b.settled('[data-transcript-user="own"]');
 		const r = await b.box('[data-transcript-user="own"]');
 		const point = { x: r.x + r.width - 60, y: r.y + r.height / 2 };
 		await b.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+		if (newMessage) {
+			await client.root(async (ctx) => {
+				const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+				await sender.submit({ parts: ["chat"], to: "people", whenBusy: "steer", requestId: "chat" }, ctx);
+			}, context);
+			await wait(`document.querySelectorAll('[data-branch-actions]').length === 2`);
+		}
 		await wait(`!!document.querySelector('[data-branch-choose="edit"]')`);
 		assert.equal(
 			await b.evaluate(
@@ -808,7 +817,7 @@ test("手机长按可选编辑和撤回，普通重答不弹窗", async (t) => {
 		);
 		await b.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
 	};
-	await held();
+	await held(true);
 	await click('[data-branch-choose="edit"]');
 	await wait(`document.querySelector('[data-branch-page="edit"] [data-message]')?.textContent==='long press'`);
 	await b.settled("[data-branch-cancel]");
@@ -1042,6 +1051,50 @@ test("删除切换未确认时保留原分支，不执行删除", async (t) => {
 	assert.equal(await b.evaluate(`!!document.querySelector('[data-branch-restore]')`), false);
 	await click('[data-branch-target="1"]');
 	await answer("see old;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("从首条消息删除时优先切到相邻版本，不切到继承了原文的较新分支", async (t) => {
+	const { b, server, send, edit, answer, click, wait } = await session(t);
+	await send("A", "see A;");
+	await send("B", "see A|B;");
+	await edit(0, "A", "2", "see A2;");
+	await click("[data-branch-prev]:enabled");
+	await answer("see A|B;");
+	await edit(1, "B", "2", "see A|B2;");
+	await click("[data-branch-prev]:enabled");
+	await answer("see A|B;");
+	await click("[data-branch-actions] [data-branch-remove]");
+	await click(erase);
+	await wait(
+		`!document.querySelector('[data-branch-page]') && /see (A2|A\\|B2);/.test(Array.from(document.querySelectorAll('${final}')).at(-1)?.textContent)`,
+	);
+	assert.match(await b.evaluate(`document.querySelector('${final}').textContent`), /see A2;/);
+	await click("[data-branch-prev]:enabled");
+	await answer("see A|B2;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("另一端删除非当前分支后，点击失效的版本箭头会刷新列表", async (t) => {
+	const { b, server, as, target, send, edit, answer, click, wait } = await session(t);
+	await send("A", "see A;");
+	await edit(0, "A", "2", "see A2;");
+	await click("[data-branch-prev]:enabled");
+	await answer("see A;");
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')`);
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		const [{ child }] = (await api.list({}, ctx)).edges;
+		const plan = await api.plan({ target: child, entry: 0 }, ctx);
+		assert.equal((await api.prepare({ kind: "remove", plan }, ctx)).status, "removed");
+	}, context);
+	await click("[data-branch-next]:enabled");
+	await b.wait(`document.querySelector('[data-branch-notice]')?.textContent.includes('对话已有变化')`);
+	await b.wait(`!document.querySelector('[data-branch-next]')`);
+	await answer("see A;");
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

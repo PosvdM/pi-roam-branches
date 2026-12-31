@@ -302,6 +302,10 @@ const Panel = memo(function Panel(props: Controls) {
 	const waiting = catalog.edges.find((e) => e.child === conversation && !e.replacement);
 	const refresh = !!waiting && (waiting.answer ? !running && props.answer > waiting.anchor : latest > waiting.anchor);
 	const expanded = sheet.isOpen(SHEET) && page.kind === "tree";
+	useEffect(() => {
+		window.addEventListener("focus", refreshList);
+		return () => window.removeEventListener("focus", refreshList);
+	}, []);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 在撤回后首次发言、打开分支列表时重新读取分叉点。
 	useEffect(() => {
 		let ignore = false;
@@ -317,7 +321,10 @@ const Panel = memo(function Panel(props: Controls) {
 	const remove = async (target: ConversationKey, entry: number) => {
 		setIssue(undefined);
 		const result = await read.run((ctx) => api.plan({ target, entry }, ctx));
-		if (result.kind === "failed") setIssue(result.error);
+		if (result.kind === "failed") {
+			setIssue(result.error);
+			refreshList();
+		}
 		if (result.kind !== "done") return;
 		setPage({ kind: "remove", plan: result.value });
 		if (!sheet.isOpen(SHEET)) sheet.open(SHEET);
@@ -448,6 +455,7 @@ const Panel = memo(function Panel(props: Controls) {
 		}
 		const why = result.kind === "failed" ? result.error : "正在切换分支";
 		setIssue(why);
+		refreshList();
 		if (transfer?.resend) throw new Error(why);
 	};
 	const visit = (target: ConversationKey) => {

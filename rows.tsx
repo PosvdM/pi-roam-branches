@@ -110,59 +110,54 @@ function useTargets(rows: Row[], api: Props["api"]) {
 	return known;
 }
 
-function useLongPress(rows: Row[], busy: boolean, open: Props["open"]) {
+// 每行独立跟踪手势，长按期间其他行的增删不能中断计时。
+function LongPress({ root, entry, busy, open }: Pick<Row, "root" | "entry"> & Pick<Props, "busy" | "open">) {
 	const latest = useRef({ open, busy });
 	useLayoutEffect(() => {
 		latest.current = { open, busy };
 	});
-	useEffect(() => {
-		const clean: (() => void)[] = [];
-		for (const row of rows) {
-			if (row.kind !== "own") continue;
-			const bubble = row.root.querySelector<HTMLElement>('[data-transcript-user="own"]');
-			if (!bubble) continue;
-			let touch: PointerEvent | undefined;
-			let timer: ReturnType<typeof setTimeout>;
-			const clear = () => {
-				clearTimeout(timer);
-				touch = undefined;
-			};
-			const down = (event: PointerEvent) => {
-				clear();
-				if (
-					latest.current.busy ||
-					event.pointerType !== "touch" ||
-					!event.isPrimary ||
-					(event.target instanceof Element && event.target.closest("a,button,[role=button]"))
-				)
-					return;
-				touch = event;
-				timer = setTimeout(() => !latest.current.busy && latest.current.open(row.entry, "actions"), 500);
-			};
-			const move = (event: PointerEvent) => {
-				if (touch && Math.hypot(event.clientX - touch.clientX, event.clientY - touch.clientY) > 10) clear();
-			};
-			const menu = (event: Event) => {
-				if (touch) event.preventDefault();
-			};
-			bubble.addEventListener("pointerdown", down);
-			bubble.addEventListener("pointermove", move);
-			bubble.addEventListener("pointercancel", clear);
-			bubble.addEventListener("pointerup", clear);
-			bubble.addEventListener("contextmenu", menu);
-			clean.push(() => {
-				clear();
-				bubble.removeEventListener("pointerdown", down);
-				bubble.removeEventListener("pointermove", move);
-				bubble.removeEventListener("pointercancel", clear);
-				bubble.removeEventListener("pointerup", clear);
-				bubble.removeEventListener("contextmenu", menu);
-			});
-		}
-		return () => {
-			for (const remove of clean) remove();
+	useLayoutEffect(() => {
+		let touch: PointerEvent | undefined;
+		let timer: ReturnType<typeof setTimeout>;
+		const clear = () => {
+			clearTimeout(timer);
+			touch = undefined;
 		};
-	}, [rows]);
+		const down = (event: PointerEvent) => {
+			clear();
+			if (
+				latest.current.busy ||
+				event.pointerType !== "touch" ||
+				!event.isPrimary ||
+				!(event.target instanceof Element) ||
+				!event.target.closest('[data-transcript-user="own"]') ||
+				event.target.closest("a,button,[role=button]")
+			)
+				return;
+			touch = event;
+			timer = setTimeout(() => !latest.current.busy && latest.current.open(entry, "actions"), 500);
+		};
+		const move = (event: PointerEvent) => {
+			if (touch && Math.hypot(event.clientX - touch.clientX, event.clientY - touch.clientY) > 10) clear();
+		};
+		const menu = (event: Event) => {
+			if (touch) event.preventDefault();
+		};
+		root.addEventListener("pointerdown", down);
+		root.addEventListener("pointermove", move);
+		root.addEventListener("pointercancel", clear);
+		root.addEventListener("pointerup", clear);
+		root.addEventListener("contextmenu", menu);
+		return () => {
+			clear();
+			root.removeEventListener("pointerdown", down);
+			root.removeEventListener("pointermove", move);
+			root.removeEventListener("pointercancel", clear);
+			root.removeEventListener("pointerup", clear);
+			root.removeEventListener("contextmenu", menu);
+		};
+	}, [root, entry]);
+	return null;
 }
 
 // 回到末尾时 Roam 会卸载很早的行。移动同一个容器，避免丢掉正在修改的正文、附件和撤销记录。
@@ -179,7 +174,6 @@ function Inline({ target, children }: { target: Element; children: ReactNode }) 
 export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, regenerate, remove, editing }: Props) {
 	const rows = useRows(dock);
 	const known = useTargets(rows, api);
-	useLongPress(rows, busy, open);
 	return (
 		<>
 			{rows.map(({ root, entry, kind }) => {
@@ -238,6 +232,7 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 						)}
 						{own && (
 							<>
+								<LongPress {...{ root, entry, busy, open }} />
 								<button
 									type="button"
 									aria-label="编辑消息"
