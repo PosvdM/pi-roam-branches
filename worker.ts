@@ -91,7 +91,9 @@ function answered(entry: EntryRecord) {
 function preview(entry: EntryRecord | undefined) {
 	const msg = entry?.model?.[0];
 	const text =
-		msg?.role === "assistant" ? msg.content.find((part) => part.type === "text")?.text : entry && words(entry)?.text;
+		msg?.role === "assistant"
+			? msg.content.find((part) => part.type === "text" && part.text.trim())?.text
+			: entry && words(entry)?.text;
 	if (!text) return "";
 	const start = text.slice(0, 240).trim();
 	const plain = msg?.role === "assistant" ? start.replace(/^#{1,6}\s+/, "").replace(/\*\*|`/g, "") : start;
@@ -109,7 +111,8 @@ async function* history(tx: Tx, id: ConversationId, from?: number, forward = fal
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanEntries(query, cursor ? 32 : 4, cursor);
-		yield* page.items;
+		// 压缩摘要在模型上下文里也用 user 角色，但不代表有人发了新消息。
+		for (const entry of page.items) if (entry.kind !== "pi.compaction") yield entry;
 		cursor = page.next;
 	} while (cursor);
 }

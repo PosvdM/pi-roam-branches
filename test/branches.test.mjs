@@ -800,6 +800,12 @@ test("手机长按可选编辑和撤回，普通重答不弹窗", async (t) => {
 		const point = { x: r.x + r.width - 60, y: r.y + r.height / 2 };
 		await b.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
 		await wait(`!!document.querySelector('[data-branch-choose="edit"]')`);
+		assert.equal(
+			await b.evaluate(
+				`document.querySelector('[data-transcript-user="own"]').dispatchEvent(new MouseEvent("contextmenu",{cancelable:true,bubbles:true}))`,
+			),
+			false,
+		);
 		await b.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
 	};
 	await held();
@@ -844,6 +850,25 @@ test("重答切换未确认不启动，刷新和后续提问不补发，未完�
 	await answer("see old;");
 	await wait(`!!document.querySelector('[data-branch-regenerate]')`);
 	assert.equal(await b.evaluate('document.querySelectorAll("[data-branch-prev]").length'), 0);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("重答中途自动压缩仍显示回答版本，可以再次重答", async (t) => {
+	const { b, server, as, target, send, action, answer, wait } = await session(t);
+	await send("earlier", "see earlier;");
+	await send("overflow", "see earlier|overflow;");
+	await action(1, "regenerate");
+	await answer("summary=true");
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		const [edge] = await api.list({}, ctx);
+		assert.ok(edge.replacement > edge.anchor, JSON.stringify(edge));
+	}, context);
+	await wait(`document.querySelector('[data-branch-answer] [data-branch-prev]:enabled')`);
+	await action(1, "regenerate");
+	await wait(`Array.from(document.querySelectorAll('[data-branch-answer]')).at(-1)?.textContent.includes('3 / 3')`);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

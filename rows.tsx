@@ -109,12 +109,11 @@ function useTargets(rows: Row[], api: Props["api"]) {
 }
 
 function useLongPress(rows: Row[], busy: boolean, open: Props["open"]) {
-	const latest = useRef(open);
+	const latest = useRef({ open, busy });
 	useLayoutEffect(() => {
-		latest.current = open;
+		latest.current = { open, busy };
 	});
 	useEffect(() => {
-		if (busy) return;
 		const clean: (() => void)[] = [];
 		for (const row of rows) {
 			if (row.kind !== "own") continue;
@@ -129,13 +128,14 @@ function useLongPress(rows: Row[], busy: boolean, open: Props["open"]) {
 			const down = (event: PointerEvent) => {
 				clear();
 				if (
+					latest.current.busy ||
 					event.pointerType !== "touch" ||
 					!event.isPrimary ||
 					(event.target instanceof Element && event.target.closest("a,button,[role=button]"))
 				)
 					return;
 				touch = event;
-				timer = setTimeout(() => latest.current(row.entry, "actions"), 500);
+				timer = setTimeout(() => !latest.current.busy && latest.current.open(row.entry, "actions"), 500);
 			};
 			const move = (event: PointerEvent) => {
 				if (touch && Math.hypot(event.clientX - touch.clientX, event.clientY - touch.clientY) > 10) clear();
@@ -160,7 +160,7 @@ function useLongPress(rows: Row[], busy: boolean, open: Props["open"]) {
 		return () => {
 			for (const remove of clean) remove();
 		};
-	}, [rows, busy]);
+	}, [rows]);
 }
 
 // 回到末尾时 Roam 会卸载很早的行。移动同一个容器，避免丢掉正在修改的正文、附件和撤销记录。
