@@ -10,7 +10,6 @@ import {
 import { type ConversationKey, INPUT_ENTRY, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { AgentConversation, ChatEntry, type SendPart } from "@earendil-works/pi-roam/v1/sessions";
 import {
-	CheckIcon,
 	CloseIcon,
 	type ConversationView,
 	createPortal,
@@ -18,12 +17,12 @@ import {
 	type Held,
 	type LiveState,
 	SheetFrame,
-	SubdirectoryArrowRightIcon,
 	useAction,
 	useHeld,
 	useHost,
 	useMe,
 	useSheet,
+	useWorkspace,
 } from "@earendil-works/pi-roam/v1/web";
 import { type SessionAgent, useSessionAgent } from "@earendil-works/pi-roam/v1/web/sessions";
 import {
@@ -33,8 +32,19 @@ import {
 	type ComposerSegment,
 	composerPart,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Branches, type Edge, type Message, type Move } from "./contract.ts";
+import {
+	memo,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useReducer,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
+import { Branches, type Catalog, type Message, type Move, type Plan } from "./contract.ts";
+import { Library, Removal } from "./library.tsx";
 import { branches } from "./plugin.ts";
 import { Rows } from "./rows.tsx";
 import { treeOf } from "./tree.ts";
@@ -160,7 +170,7 @@ function segments(parts: readonly SendPart[]): ComposerSegment[] {
 
 // setMain 会卸载整个会话视图。只在发起操作的页面交接一次，刷新或从另一台设备打开不会触发重发。
 type Delivery = { message: Message; resend: boolean };
-type Transfer = (Delivery | { ticket: string }) & { confirmed: Promise<boolean>; deadline: number };
+type Transfer = (Delivery | { ticket: string; remove: boolean }) & { confirmed: Promise<boolean>; deadline: number };
 const transfers = new WeakMap<Host, Map<string, Transfer>>();
 function inbox(host: Host) {
 	let box = transfers.get(host);
@@ -173,6 +183,7 @@ function inbox(host: Host) {
 function useIncoming(
 	{ session, person, conversation, send, api, generate, insert, focus, latest }: Controls,
 	report: (text: string) => void,
+	refresh: () => void,
 	recipient: (restored: { to: Message["to"]; latest: number }) => void,
 ) {
 	const box = inbox(useHost());
@@ -186,6 +197,20 @@ function useIncoming(
 		if (!item) return;
 		box.delete(key);
 		if ("ticket" in item) {
+			if (item.remove) {
+				void overlap(async (ctx) => {
+					if (
+						!(await item.confirmed) ||
+						Date.now() > item.deadline ||
+						!(await api.finish({ ticket: item.ticket }, ctx))
+					)
+						throw new Error("未能确认删除，请核对分支列表。");
+				}).then((result) => {
+					if (result.kind === "failed") report(result.error);
+					refresh();
+				});
+				return;
+			}
 			void start(async (ctx) => {
 				if (
 					!(await item.confirmed) ||
@@ -230,6 +255,7 @@ function useIncoming(
 		overlap,
 		person,
 		recipient,
+		refresh,
 		report,
 		run,
 		send,
@@ -240,6 +266,7 @@ function useIncoming(
 type Editing = { entry: number; message: Message };
 type Page =
 	| { kind: "tree" }
+	| { kind: "remove"; plan: Plan }
 	| { kind: "visit"; target: ConversationKey }
 	| { kind: "regenerate"; entry: number }
 	| ({ kind: "actions" | "recall" } & Editing);
@@ -250,13 +277,20 @@ const Panel = memo(function Panel(props: Controls) {
 	const [issue, setIssue] = useState<string>();
 	const [restored, setRecipient] = useState<{ to: Message["to"]; latest: number }>();
 	const recipient = restored?.latest === latest ? restored.to : undefined;
-	useIncoming(props, setIssue, setRecipient);
+	const [revision, refreshList] = useReducer((n: number) => n + 1, 0);
+	useIncoming(props, setIssue, refreshList, setRecipient);
+	const place = useWorkspace(session, ["info"]);
+	const info = place.kind === "ready" ? place.held.data.info : undefined;
+	const parent = useWorkspace(info?.parent ?? undefined, []);
+	const held = parent.kind === "ready" ? parent.held : undefined;
+	const removal = useAction(held);
+	const permission = held?.can.move;
 	const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
 	const [editing, setEditing] = useState<Editing>();
 	const dock = anchor?.closest("[data-main-foot]") ?? null;
 	const field = Field.useActions();
-	const [edges, setEdges] = useState<Edge[]>([]);
-	const tree = useMemo(() => treeOf(edges), [edges]);
+	const [catalog, setCatalog] = useState<Catalog>({ edges: [], hidden: [], root: "" });
+	const tree = useMemo(() => treeOf(catalog), [catalog]);
 	const sheet = useSheet();
 	const [page, setPage] = useState<Page>({ kind: "tree" });
 	const read = useAction(api);
@@ -265,7 +299,7 @@ const Panel = memo(function Panel(props: Controls) {
 	const halt = useAction(stop);
 	const { overlap } = useAction(api);
 	const busy = change.pending || read.pending;
-	const waiting = edges.find((e) => e.child === conversation && !e.replacement);
+	const waiting = catalog.edges.find((e) => e.child === conversation && !e.replacement);
 	const refresh = !!waiting && (waiting.answer ? !running && props.answer > waiting.anchor : latest > waiting.anchor);
 	const expanded = sheet.isOpen(SHEET) && page.kind === "tree";
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 在撤回后首次发言、打开分支列表时重新读取分叉点。
@@ -273,13 +307,28 @@ const Panel = memo(function Panel(props: Controls) {
 		let ignore = false;
 		void overlap((ctx) => api.list({}, ctx)).then((result) => {
 			if (ignore) return;
-			if (result.kind === "done") setEdges(result.value);
+			if (result.kind === "done") setCatalog(result.value);
 			else setIssue(result.error);
 		});
 		return () => {
 			ignore = true;
 		};
-	}, [api, overlap, refresh, expanded]);
+	}, [api, overlap, refresh, expanded, revision]);
+	const remove = async (target: ConversationKey, entry: number) => {
+		setIssue(undefined);
+		const result = await read.run((ctx) => api.plan({ target, entry }, ctx));
+		if (result.kind === "failed") setIssue(result.error);
+		if (result.kind !== "done") return;
+		setPage({ kind: "remove", plan: result.value });
+		if (!sheet.isOpen(SHEET)) sheet.open(SHEET);
+	};
+	const restore = async (target: ConversationKey) => {
+		setIssue(undefined);
+		const result = await change.run((ctx) => api.restore({ target }, ctx));
+		if (result.kind === "failed") setIssue(result.error);
+		else if (result.kind !== "done" || !result.value) setIssue("列表已变化，请重新选择分支。");
+		refreshList();
+	};
 	const open = async (entry: number, kind: "edit" | "recall" | "actions") => {
 		setIssue(undefined);
 		const data = await read.run(async (ctx) => {
@@ -334,6 +383,26 @@ const Panel = memo(function Panel(props: Controls) {
 				if (stopped.kind !== "done") throw new Error(stopped.kind === "busy" ? "正在停止" : stopped.error);
 				next = await api.prepare(action, ctx);
 			}
+			if (next.status === "removed") return { removed: true } as const;
+			if (next.status === "permanent") {
+				const ticket = next.ticket;
+				try {
+					if (
+						action.kind !== "remove" ||
+						!action.plan.permanent ||
+						!permission ||
+						!info ||
+						info.workspace !== session
+					)
+						throw new Error("不能删除此会话，请核对权限和分支。");
+					const gone = await removal.run((c) => permission.removeWorkspace({ workspace: session }, c));
+					if (gone.kind !== "done") throw new Error(gone.kind === "failed" ? gone.error : "正在删除会话");
+					return;
+				} catch (error) {
+					await api.unlock({ ticket }, ctx).catch(() => {});
+					throw error;
+				}
+			}
 			if (next.status !== "ready")
 				throw new Error(
 					next.status === "busy"
@@ -345,8 +414,12 @@ const Panel = memo(function Panel(props: Controls) {
 			const { target, ticket } = next;
 			const key = `${person}/${session}/${target}`;
 			const { promise, resolve } = Promise.withResolvers<boolean>();
-			if (transfer || action.kind === "regenerate") {
-				box.set(key, { ...(transfer ?? { ticket }), confirmed: promise, deadline: Date.now() + 15000 });
+			if (transfer || action.kind === "regenerate" || action.kind === "remove") {
+				box.set(key, {
+					...(transfer ?? { ticket, remove: action.kind === "remove" }),
+					confirmed: promise,
+					deadline: Date.now() + 15000,
+				});
 				// 页面离开时不在后台发送。很晚才挂载的输入框只能接收草稿。
 				setTimeout(() => resolve(false), 15000);
 				setTimeout(() => box.delete(key), 300000);
@@ -364,7 +437,10 @@ const Panel = memo(function Panel(props: Controls) {
 			}
 		});
 		if (result.kind === "done") {
-			if (result.value) {
+			if (result.value?.removed) {
+				setPage({ kind: "tree" });
+				refreshList();
+			} else if (result.value) {
 				setPage({ kind: "regenerate", entry: result.value.entry });
 				sheet.open(SHEET);
 			} else if (sheet.isOpen(SHEET)) sheet.close();
@@ -408,6 +484,12 @@ const Panel = memo(function Panel(props: Controls) {
 		visit: "切换分支",
 		recall: "撤回消息",
 		actions: "消息操作",
+		remove:
+			page.kind === "remove" && page.plan.permanent
+				? "删除整个会话？"
+				: page.kind === "remove" && page.plan.entry
+					? "从这里删除？"
+					: "删除分支？",
 		regenerate: "重新生成",
 	}[page.kind];
 	const cancelEdit = () => {
@@ -426,6 +508,7 @@ const Panel = memo(function Panel(props: Controls) {
 			<Rows
 				{...{ dock, api, tree, open, visit }}
 				busy={blocked}
+				remove={(entry) => void remove(conversation, entry)}
 				regenerate={(entry) => void move({ kind: "regenerate", entry, confirmed: false })}
 				editing={
 					editing && {
@@ -472,7 +555,9 @@ const Panel = memo(function Panel(props: Controls) {
 				<SheetFrame title={title} onClose={close}>
 					<div className={styles.body} data-branch-page={page.kind}>
 						<SheetBody
-							{...{ conversation, tree, page, visit, running, move, busy, close }}
+							{...{ conversation, tree, page, visit, running, move, busy, close, remove, restore }}
+							name={info?.name ?? "当前会话"}
+							canDelete={!!permission}
 							choose={(kind, selected) => {
 								if (kind === "recall") setPage({ ...selected, kind });
 								else {
@@ -490,6 +575,10 @@ const Panel = memo(function Panel(props: Controls) {
 });
 
 type SheetProps = Pick<Controls, "conversation" | "running"> & {
+	name: string;
+	canDelete: boolean;
+	remove: (target: ConversationKey, entry: number) => void;
+	restore: (target: ConversationKey) => void;
 	choose: (kind: "edit" | "recall", selected: Editing) => void;
 	tree: ReturnType<typeof treeOf>;
 	page: Page;
@@ -498,43 +587,24 @@ type SheetProps = Pick<Controls, "conversation" | "running"> & {
 	busy: boolean;
 	close: () => void;
 };
-function SheetBody({ conversation, choose, tree, page, visit, running, move, busy, close }: SheetProps) {
-	if (page.kind === "tree")
-		return (
-			<>
-				<p>切换后，所有打开这个会话的人都会看到所选分支。已执行的操作不会回滚。</p>
-				<div className={styles.tree}>
-					{tree.rows.map(({ key, depth, edge }, index) => (
-						<button
-							key={key}
-							type="button"
-							disabled={busy || key === conversation}
-							aria-current={key === conversation}
-							data-branch-target={key}
-							onClick={() => visit(key)}
-							style={{ paddingInlineStart: `${Math.min(depth, 6) + 0.6}rem` }}
-						>
-							{edge && <SubdirectoryArrowRightIcon />}
-							<span>
-								{edge ? (
-									<>
-										<small>
-											分支 {index} · {edge.answer ? "重新回答" : "从"}「{edge.before}」
-											{edge.answer ? "" : "分出"}
-										</small>
-										{edge.after || (edge.answer ? "未生成回答" : "未发送新消息")}
-									</>
-								) : (
-									"原始对话"
-								)}
-							</span>
-							{key === conversation && <CheckIcon />}
-						</button>
-					))}
-				</div>
-				{tree.rows.length === 1 && <p>编辑、撤回消息或重新生成回答后，可以在这里切回原来的对话。</p>}
-			</>
-		);
+function SheetBody({
+	conversation,
+	choose,
+	tree,
+	page,
+	visit,
+	running,
+	move,
+	busy,
+	close,
+	name,
+	canDelete,
+	remove,
+	restore,
+}: SheetProps) {
+	if (page.kind === "tree") return <Library {...{ tree, conversation, busy, visit, remove, restore }} />;
+	if (page.kind === "remove")
+		return <Removal {...{ name, canDelete, busy, close }} plan={page.plan} confirm={() => void move(page)} />;
 	if (page.kind === "visit")
 		return (
 			<>
@@ -568,13 +638,24 @@ function SheetBody({ conversation, choose, tree, page, visit, running, move, bus
 				<div className={styles.buttons}>
 					<Button
 						type="button"
+						semantic="negative"
+						hierarchy="tertiary"
+						data-branch-choose="remove"
+						disabled={busy}
+						onClick={() => remove(conversation, page.entry)}
+					>
+						删除
+					</Button>
+					<Button
+						type="button"
 						hierarchy="secondary"
+						disabled={busy}
 						data-branch-choose="recall"
 						onClick={() => choose("recall", page)}
 					>
 						撤回
 					</Button>
-					<Button type="button" data-branch-choose="edit" onClick={() => choose("edit", page)}>
+					<Button type="button" disabled={busy} data-branch-choose="edit" onClick={() => choose("edit", page)}>
 						编辑
 					</Button>
 				</div>

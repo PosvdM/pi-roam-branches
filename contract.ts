@@ -22,6 +22,7 @@ export type Message = Static<typeof Message>;
 // anchor 是保留的最后一条记录。第一条消息之前没有记录，用 0 表示。
 const Edge = obj({
 	base: ConversationKey,
+	parent: ConversationKey,
 	child: ConversationKey,
 	anchor: int({ min: 0 }),
 	original: entry,
@@ -31,7 +32,13 @@ const Edge = obj({
 	after: str(),
 });
 export type Edge = Static<typeof Edge>;
+const Catalog = obj({ edges: arr(Edge), hidden: arr(ConversationKey), root: str() });
+export type Catalog = Static<typeof Catalog>;
+const cut = { target: ConversationKey, entry: int({ min: 0, max: Number.MAX_SAFE_INTEGER }) };
+const Plan = obj({ ...cut, answer: bool(), tail: int({ min: 0 }), stamp: str(), permanent: bool(), preview: str() });
+export type Plan = Static<typeof Plan>;
 const Move = union([
+	obj({ kind: lit("remove"), plan: Plan }),
 	obj({ kind: lit("fork"), entry }),
 	obj({ kind: lit("visit"), target: ConversationKey }),
 	obj({ kind: lit("regenerate"), entry, confirmed: bool() }),
@@ -43,7 +50,10 @@ export const Branches = branches.remote("tree", {
 	hostAddress: ({ session }) => Session({ session }),
 	admission: obj({}),
 	methods: {
-		list: method(obj({}), arr(Edge)),
+		list: method(obj({}), Catalog),
+		plan: method(obj(cut), Plan),
+		finish: method(obj({ ticket: str() }), bool()),
+		restore: method(obj({ target: ConversationKey }), bool()),
 		original: method(obj({ entry }), Message),
 		last: method(obj({}), int({ min: 0 })),
 		targets: method(obj({ entries: arr(entry, { max: 64 }) }), arr(entry)),
@@ -52,14 +62,17 @@ export const Branches = branches.remote("tree", {
 			Move,
 			union([
 				obj({ status: lit("ready"), target: ConversationKey, ticket: str() }),
-				obj({ status: oneOf("running", "stale", "busy", "confirm") }),
+				obj({ status: lit("permanent"), ticket: str() }),
+				obj({ status: oneOf("removed", "running", "stale", "busy", "confirm") }),
 			]),
 		),
 		unlock: method(obj({ ticket: str() })),
 		fresh: method(obj({}), bool()),
 	},
 	ticks: {
-		configure: { gives: ["list", "original", "last", "targets", "prepare", "unlock", "fresh"] },
+		configure: {
+			gives: ["list", "plan", "finish", "restore", "original", "last", "targets", "prepare", "unlock", "fresh"],
+		},
 		send: { gives: ["start"] },
 	},
 });

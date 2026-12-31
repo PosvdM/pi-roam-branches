@@ -263,7 +263,7 @@ test("其他成员不能修改原作者的消息，多端同时点击只分一�
 		await assert.rejects(api.prepare(attempt, ctx));
 		assert.deepEqual(await api.targets({ entries: [completed] }, ctx), []);
 		await assert.rejects(api.prepare({ kind: "regenerate", entry: completed, confirmed: true }, ctx));
-		assert.deepEqual(await api.list({}, ctx), []);
+		assert.deepEqual((await api.list({}, ctx)).edges, []);
 	}, context);
 	const second = await server.client(as, context);
 	await client.root(async (ctx) => {
@@ -274,7 +274,7 @@ test("其他成员不能修改原作者的消息，多端同时点击只分一�
 			assert.deepEqual(results.map((r) => r.status).sort(), ["busy", "ready"]);
 			await api.unlock({ ticket: results.find((r) => r.status === "ready").ticket }, ctx);
 		}, context);
-		const rows = await api.list({}, ctx);
+		const rows = (await api.list({}, ctx)).edges;
 		assert.equal(rows.length, 1);
 		assert.equal(rows[0].original, entry);
 		assert.equal(rows[0].replacement, 0);
@@ -299,7 +299,7 @@ test("其他成员不能修改原作者的消息，多端同时点击只分一�
 		const connection = await restarted.client(as, context);
 		await connection.root(async (ctx) => {
 			const api = withTicks(await ctx.get(Branches, target), "configure");
-			const edges = await api.list({}, ctx);
+			const edges = (await api.list({}, ctx)).edges;
 			assert.equal(edges.length, 1);
 			assert.equal(edges[0].after, "three");
 			const visit = await api.prepare({ kind: "visit", target: edges[0].child }, ctx);
@@ -334,7 +334,7 @@ test("提及保留身份，编辑取消不改历史，换模型后进入原分�
 	await wait(`!document.querySelector('[data-branch-page]')`);
 	await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		assert.deepEqual(await api.list({}, ctx), []);
+		assert.deepEqual((await api.list({}, ctx)).edges, []);
 	}, context);
 	await action(0, "edit");
 	await click("[data-branch-save]");
@@ -342,7 +342,7 @@ test("提及保留身份，编辑取消不改历史，换模型后进入原分�
 	await answer("see hi @Tester world;");
 	await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		const [edge] = await api.list({}, ctx);
+		const [edge] = (await api.list({}, ctx)).edges;
 		const fork = withTicks(await ctx.get(Branches, { ...target, conversation: edge.child }), "configure");
 		assert.deepEqual((await fork.original({ entry: edge.replacement }, ctx)).parts, parts);
 		await click("[data-providers-model-trigger]");
@@ -556,7 +556,7 @@ test("撤回后先收到插件提醒和其他成员发言，版本箭头对成�
 	const client = await server.client(as, context);
 	const child = await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		return (await api.list({}, ctx))[0].child;
+		return (await api.list({}, ctx)).edges[0].child;
 	}, context);
 	await server.host.root(async (ctx) => {
 		const control = await ctx.get(SessionControl, { session: target.session });
@@ -643,7 +643,7 @@ test("原分支在后台收到请求后仍能切回停止，通知不改变同�
 	const client = await server.client(as, context);
 	const child = await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		return (await api.list({}, ctx))[0].child;
+		return (await api.list({}, ctx)).edges[0].child;
 	}, context);
 	await server.host.root(async (ctx) => {
 		const control = await ctx.get(SessionControl, { session: target.session });
@@ -707,7 +707,7 @@ test("历史重答沿用原问题和当前模型，问题与回答分别编号�
 	const client = await server.client(as, context);
 	await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		const [edge] = await api.list({}, ctx);
+		const [edge] = (await api.list({}, ctx)).edges;
 		await click("[data-providers-model-trigger]");
 		await click('[data-providers-model="faux-thinking"]');
 		const feed = withTicks(await ctx.get(AgentConversation, { ...target, conversation: edge.child }), "read");
@@ -747,7 +747,7 @@ test("工具轮重答须确认，取消后不分叉，重新生成不混入原�
 	const client = await server.client(as, context);
 	await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		assert.deepEqual(await api.list({}, ctx), []);
+		assert.deepEqual((await api.list({}, ctx)).edges, []);
 	}, context);
 	await action(0, "regenerate");
 	await click("[data-branch-confirm]");
@@ -863,12 +863,185 @@ test("重答中途自动压缩仍显示回答版本，可以再次重答", async
 	const client = await server.client(as, context);
 	await client.root(async (ctx) => {
 		const api = withTicks(await ctx.get(Branches, target), "configure");
-		const [edge] = await api.list({}, ctx);
+		const [edge] = (await api.list({}, ctx)).edges;
 		assert.ok(edge.replacement > edge.anchor, JSON.stringify(edge));
 	}, context);
 	await wait(`document.querySelector('[data-branch-answer] [data-branch-prev]:enabled')`);
 	await action(1, "regenerate");
 	await wait(`Array.from(document.querySelectorAll('[data-branch-answer]')).at(-1)?.textContent.includes('3 / 3')`);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+const erase = '[data-branch-erase="branch"]';
+const purge = '[data-branch-erase="session"]';
+test("从消息删除只保留之前的对话和空草稿，最近删除能找回完整对话", async (t) => {
+	const { b, server, send, click, answer, wait, snap } = await session(t);
+	await send("head", "see head;");
+	await send("middle", "see head|middle;");
+	await send("tail", "see head|middle|tail;");
+	await b.type("[data-main-foot] [data-message]", "draft");
+	await b.evaluate(`document.querySelectorAll("[data-branch-actions] [data-branch-remove]")[1].click()`);
+	await b.settled(erase);
+	await snap("delete-message");
+	await click(erase);
+	await answer("see head;");
+	await wait(
+		`!document.querySelector('[data-branch-prev]')&&document.querySelectorAll('[data-transcript-user]').length===1`,
+	);
+	await send("new", "see head|new; tools=0; saved=false; answers=1");
+	await b.reload();
+	await answer("see head|new;");
+	await click("[data-branch-tree]");
+	await click("[data-branch-page] summary");
+	await snap("deleted");
+	await click('[data-branch-restore="1"]');
+	await click('[data-branch-target="1"]');
+	await answer("see head|middle|tail;");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='draft'`);
+	await click("[data-branch-next]");
+	await answer("see head|new;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("删除唯一的回答保留问题，不启动重答；删除最后一个完整分支会确认并永久移除临时会话", async (t) => {
+	const { b, workspace, server, send, click, wait, snap } = await session(t);
+	const store = await thingsStore(server.host, context);
+	await send("only", "see only;");
+	await click("[data-branch-actions] [data-branch-remove]");
+	await b.settled(purge);
+	await snap("purge");
+	await click("[data-branch-keep]");
+	await wait(`!document.querySelector('[data-branch-page]')`);
+	assert.ok(await store.workspace(workspace, context));
+	await click("[data-branch-answer] [data-branch-remove]");
+	await click(erase);
+	await wait(
+		`!document.querySelector('${final}')&&document.querySelector('[data-transcript-user]')?.textContent.includes('only')`,
+	);
+	await click("[data-branch-tree]");
+	await wait(
+		`document.querySelectorAll('[data-branch-target]').length===1 && document.querySelector('[data-branch-restore="1"]')`,
+	);
+	await click("[data-branch-trash]");
+	await b.settled(purge);
+	await wait(`document.querySelector('[data-branch-page="remove"]').textContent.includes('最近删除')`);
+	await click(purge);
+	await b.wait(`!location.pathname.includes('${workspace}')`);
+	assert.equal(await store.workspace(workspace, context), undefined);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("从列表移走原始分支和当前分支，保留后代及继承的版本箭头，恢复后重新编号", async (t) => {
+	const { b, server, send, edit, action, click, wait, answer } = await session(t);
+	await send("first", "see first;");
+	await send("second", "see first|second;");
+	await edit(1, "second", "X", "see first|secondX;");
+	await edit(0, "first", "B", "see firstB;");
+	await click("[data-branch-tree]");
+	await click('[data-branch-trash="1"]');
+	await click(erase);
+	await wait(
+		`!document.querySelector('[data-branch-trash="1"]') && document.querySelectorAll('[data-branch-target]').length===2`,
+	);
+	await b.escape();
+	await click("[data-branch-actions] [data-branch-prev]");
+	await answer("see first|secondX;");
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-branch-next]').length`), 1);
+	await click("[data-branch-tree]");
+	await b.evaluate(
+		`document.querySelector('[data-branch-target][aria-current="true"]').parentElement.querySelector('[data-branch-trash]').click()`,
+	);
+	await click(erase);
+	await answer("see firstB;");
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-restore]').length===2`);
+	await click("summary");
+	await click('[data-branch-restore="1"]');
+	await click('[data-branch-target="1"]');
+	await answer("see first|second;");
+	await action(0, "next");
+	await answer("see firstB;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("手机从回答删除当前版本，切回之前的回答，后续提问不丢失", async (t) => {
+	const { b, server, send, click, wait, answer } = await session(t);
+	await b.size(PHONE);
+	await send("first", "see first;");
+	await send("second", "see first|second;");
+	await click("[data-branch-regenerate]");
+	await wait(`document.querySelector('[data-branch-answer]')?.textContent.includes('2 / 2')`);
+	await click("[data-branch-answer] [data-branch-remove]");
+	await click(erase);
+	await answer("see first|second;");
+	await wait(`!document.querySelector('[data-branch-next]')`);
+	await click("[data-branch-tree]");
+	await wait(`!!document.querySelector('[data-branch-restore]')`);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("删除预览过期后不能删新内容，别人不能从我的消息或回答截断，运行时不删除", async (t) => {
+	const { b, server, workspace, target, as, send, wait, click, answer } = await session(t);
+	await send("go", "see go;");
+	await click("[data-branch-actions] [data-branch-remove]");
+	await b.settled(purge);
+	const client = await server.client(as, context);
+	const entries = await client.root(async (ctx) => {
+		const feed = await ctx.get(AgentConversation, target);
+		const entries = await withTicks(feed, "read").entries({ limit: 20 }, ctx);
+		await withTicks(feed, "send").submit({ parts: ["more"], whenBusy: "steer", requestId: "new-question" }, ctx);
+		return entries.items;
+	}, context);
+	await answer("see go|more;");
+	await click(purge);
+	await b.wait(`document.querySelector('[data-branch-page]')?.textContent.includes('对话已有变化')`);
+	await click("[data-branch-keep]");
+	await wait(`!document.querySelector('[data-branch-page]')`);
+	const other = await server.client(
+		await person(server, { name: "Editor", in: [workspace], role: "editor" }, context),
+		context,
+	);
+	await other.root(async (ctx) => {
+		const api = withTicks(await ctx.get(Branches, target), "configure");
+		for (const kind of ["pi.harness.input", "pi.assistant"])
+			await assert.rejects(
+				api.plan({ target: target.conversation, entry: entries.find((e) => e.kind === kind).id }, ctx),
+			);
+	}, context);
+	await send("wait");
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	await click("[data-branch-tree]");
+	await click("[data-branch-trash]");
+	await click(purge);
+	await b.wait(`document.querySelector('[data-branch-page]')?.textContent.includes('仍在运行')`);
+	await click("[data-branch-keep]");
+	await click("[data-composer-stop]");
+	assert.ok(await (await thingsStore(server.host, context)).workspace(workspace, context));
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("删除切换未确认时保留原分支，不执行删除", async (t) => {
+	const lost = join(dir, "remove-lost");
+	await cp(plugin, lost, { recursive: true });
+	const file = join(lost, "web.tsx");
+	const source = await readFile(file, "utf8");
+	await writeFile(file, source.replace("resolve(true);", 'throw new Error("unavailable");'));
+	const { b, send, click, wait, answer, server } = await session(t, [lost]);
+	await send("old", "see old;");
+	await click("[data-branch-answer] [data-branch-remove]");
+	await click(erase);
+	await b.wait(`document.querySelector('[data-branch-notice]')?.textContent.includes('未能确认删除')`);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===2`);
+	assert.equal(await b.evaluate(`!!document.querySelector('[data-branch-restore]')`), false);
+	await click('[data-branch-target="1"]');
+	await answer("see old;");
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

@@ -3,6 +3,7 @@ import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	createPortal,
+	DeleteIcon,
 	EditIcon,
 	type Held,
 	RefreshIcon,
@@ -80,6 +81,7 @@ type Props = {
 	open: (entry: number, kind: "edit" | "recall" | "actions") => void;
 	visit: (key: ConversationKey) => void;
 	regenerate: (entry: number) => void;
+	remove: (entry: number) => void;
 	editing?: { entry: number; editor: ReactNode } | undefined;
 };
 
@@ -174,7 +176,7 @@ function Inline({ target, children }: { target: Element; children: ReactNode }) 
 	return createPortal(children, container);
 }
 
-export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, regenerate, editing }: Props) {
+export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, regenerate, remove, editing }: Props) {
 	const rows = useRows(dock);
 	const known = useTargets(rows, api);
 	useLongPress(rows, busy, open);
@@ -257,6 +259,18 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 									<UndoIcon />
 								</button>
 							</>
+						)}
+						{(own || retry) && (
+							<button
+								type="button"
+								title="从这里删除"
+								aria-label="从这里删除"
+								data-branch-remove=""
+								disabled={busy}
+								onClick={() => remove(entry)}
+							>
+								<DeleteIcon />
+							</button>
 						)}
 					</div>,
 					root,

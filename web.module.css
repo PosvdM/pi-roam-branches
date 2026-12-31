@@ -195,3 +195,46 @@
 .tools[data-branch-answer] button:not(:disabled) {
 	opacity: 1;
 }
+.line {
+	display: flex;
+	align-items: center;
+	min-inline-size: 0;
+	gap: 4px;
+}
+.line > [data-branch-target],
+.line > span {
+	min-inline-size: 0;
+	flex: 1;
+}
+.line > [data-branch-trash] {
+	color: var(--semantic-color-text-secondary);
+	justify-content: center;
+	min-width: 38px;
+}
+.line [data-branch-trash]:hover:not(:disabled),
+.tools [data-branch-remove]:hover:not(:disabled) {
+	color: var(--semantic-color-text-negative);
+}
+.bin summary {
+	cursor: pointer;
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+	padding-block: 8px;
+}
+.bin .line {
+	padding: 8px;
+}
+.bin [data-branch-restore] {
+	flex: none;
+}
+@media (max-width: 25rem) {
+	.tools[data-branch-answer] button {
+		inline-size: 30px;
+	}
+	.tools[data-branch-answer] .versions {
+		margin: 0;
+	}
+	[data-transcript-answer-foot]:has(.tools) {
+		flex-wrap: wrap;
+	}
+}

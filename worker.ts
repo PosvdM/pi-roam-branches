@@ -32,8 +32,9 @@ import {
 	type Tx,
 } from "@earendil-works/pi-roam/v1/worker";
 import { SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
-import { Branches, type Edge, type Message } from "./contract.ts";
+import { Branches, type Catalog, type Edge, type Message, type Plan } from "./contract.ts";
 import { branches } from "./plugin.ts";
+import { treeOf } from "./tree.ts";
 
 type Link = { base: ConversationKey; child: ConversationKey; anchor: number; original: number };
 // 和分叉在一个 Durable 事务内保存。这里只记关系，不另外保存消息或提及的文件内容。
@@ -90,10 +91,8 @@ function answered(entry: EntryRecord) {
 }
 function preview(entry: EntryRecord | undefined) {
 	const msg = entry?.model?.[0];
-	const text =
-		msg?.role === "assistant"
-			? msg.content.find((part) => part.type === "text" && part.text.trim())?.text
-			: entry && words(entry)?.text;
+	const block = msg?.role === "assistant" && msg.content.find((part) => part.type === "text" && part.text.trim());
+	const text = block && block.type === "text" ? block.text : entry && words(entry)?.text;
 	if (!text) return "";
 	const start = text.slice(0, 240).trim();
 	const plain = msg?.role === "assistant" ? start.replace(/^#{1,6}\s+/, "").replace(/\*\*|`/g, "") : start;
@@ -149,7 +148,9 @@ async function replacement(tx: Tx, link: Link, answer: boolean): Promise<EntryRe
 		}
 	}
 }
-async function list(tx: Tx, links: readonly Link[]) {
+async function list(tx: Tx): Promise<Catalog> {
+	const { links } = await tx.doc(Ledger);
+	const hidden = [...(await tx.doc(Trash)).hidden];
 	const rows: Edge[] = [];
 	const previews = new Map<number, { before: string; answer: boolean }>();
 	for (const link of links) {
@@ -162,15 +163,93 @@ async function list(tx: Tx, links: readonly Link[]) {
 			previews.set(original, info);
 		}
 		const next = await replacement(tx, link, info.answer);
-		rows.push({ base, child, anchor, original, ...info, after: preview(next), replacement: next?.id ?? 0 });
+		const actual = hidden.length ? (await tx.conversation(conversationId(child)))?.parent : undefined;
+		rows.push({
+			base,
+			child,
+			anchor,
+			original,
+			...info,
+			after: preview(next),
+			replacement: next?.id ?? 0,
+			parent: actual ? conversationKey(actual.conversationId) : base,
+		});
 	}
-	return rows;
+	const first = links.length ? (await history(tx, conversationId(ROOT_MAIN), 1, true).next()).value : undefined;
+	return { edges: rows, hidden, root: preview(first || undefined) };
+}
+
+// 回收站只保存分支编号。既有的 links 文档和所有对话记录保持不变。
+type Bin = { hidden: ConversationKey[]; revision: number };
+const Trash = defineDoc<Bin>({
+	kind: branches.id("trash"),
+	version: 1,
+	scope: "session",
+	initial: () => ({ hidden: [], revision: 0 }),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 31,
+});
+function available(links: readonly Link[], bin: Bin) {
+	const removed = new Set(bin.hidden);
+	return [ROOT_MAIN, ...links.map((l) => l.child)].filter((key) => !removed.has(key));
+}
+async function idle(tx: Tx, key: ConversationKey) {
+	const id = conversationId(key);
+	return !(await tx.doc(LiveDoc, id)).run && !(await tx.doc(InboxDoc, id)).items.length;
+}
+async function deletion(tx: Tx, active: ConversationKey, person: PersonId, cut: Pick<Plan, "target" | "entry">) {
+	const { target, entry } = cut;
+	const id = conversationId(target);
+	const links = (await tx.doc(Ledger)).links;
+	const bin = await tx.doc(Trash);
+	const keys = available(links, bin);
+	if (!keys.includes(active) || !keys.includes(target) || (entry && target !== active))
+		throw forbidden("分支已变化，请重新选择。");
+	const tail = (await tx.latestEntryId(id)) ?? 0;
+	const item = entry ? await at(tx, target, entry) : undefined;
+	const answer = item?.kind === "pi.assistant";
+	let previous: EntryRecord | undefined;
+	if (entry) {
+		if (answer) {
+			previous = (await question(tx, id, entry, person))?.input;
+			if (!previous) throw forbidden("只能从 Pi 对自己消息的回答处删除。");
+		} else {
+			owned(item, person);
+			previous = (await tx.scanEntries({ conversationId: id, maxEntryId: (entry - 1) as EntryId }, 1)).items[0];
+		}
+	}
+	const permanent = !previous && keys.length === 1;
+	const link = links.find((l) => l.child === target);
+	const first = entry
+		? item
+		: link
+			? await replacement(tx, link, (await at(tx, link.base, link.original))?.kind === "pi.assistant")
+			: (await history(tx, id, 1, true).next()).value;
+	const plan: Plan = {
+		answer,
+		target,
+		entry,
+		permanent,
+		tail,
+		preview: preview(first || (tail ? await at(tx, target, tail) : undefined)),
+		stamp: `${links.length}:${bin.revision}`,
+	};
+	return { plan, keys, previous, answer, item };
+}
+function hide(bin: Bin, key: ConversationKey) {
+	bin.hidden.push(key);
+	bin.revision++;
 }
 
 export default defineFacet((host) => {
 	// 一个会话进程服务所有设备。创建和服务器的 setMain 分两步，用短期占位避免两次点击交错。
 	let pending:
-		| { from: ConversationKey; ticket: string; until: number; retry?: { target: ConversationKey; person: PersonId } }
+		| {
+				from: ConversationKey;
+				ticket: string;
+				until: number;
+				remove?: { target: ConversationKey; person: PersonId; tail: number };
+				retry?: { target: ConversationKey; person: PersonId };
+		  }
 		| undefined;
 	host.serve(
 		Branches,
@@ -218,9 +297,55 @@ export default defineFacet((host) => {
 				},
 				list: async (_args, ctx) => {
 					const { open } = await get(ctx);
-					const ledger = await open.durable.snapshot(Ledger, ctx);
-					if (!ledger?.links.length) return [];
-					return open.durable.commit((tx) => list(tx, ledger.links), ctx);
+					return open.durable.commit(list, ctx);
+				},
+				plan: async (cut, ctx) => {
+					const { open, person } = await get(ctx);
+					if (!current()) throw forbidden("当前分支已变化。");
+					return open.durable.commit(async (tx) => (await deletion(tx, conversation, person, cut)).plan, ctx);
+				},
+				restore: async ({ target }, ctx) => {
+					const { open } = await get(ctx, true);
+					return open.durable.commit(async (tx) => {
+						const bin = await tx.doc(Trash);
+						const pos = bin.hidden.indexOf(target);
+						if (!current() || pos < 0 || (pending && pending.until > Date.now() && pending.from === conversation))
+							return false;
+						bin.hidden.splice(pos, 1);
+						bin.revision++;
+						return true;
+					}, ctx);
+				},
+				// 先确认切到了保留的分支，再移走旧分支。切换失败或旧分支已收到新消息，都保留原记录。
+				finish: async ({ ticket }, ctx) => {
+					const { open, person } = await get(ctx, true);
+					const lease = pending;
+					if (
+						!lease ||
+						lease.ticket !== ticket ||
+						lease.remove?.target !== conversation ||
+						lease.remove.person !== person
+					)
+						return false;
+					const { from, remove } = lease;
+					await waitForMain(ctx);
+					return open.durable.commit(async (tx) => {
+						const bin = await tx.doc(Trash);
+						if (
+							!(await idle(tx, from)) ||
+							((await tx.latestEntryId(conversationId(from))) ?? 0) !== remove.tail ||
+							bin.hidden.includes(from) ||
+							bin.hidden.includes(conversation) ||
+							from === conversation ||
+							!current() ||
+							lease !== pending ||
+							lease.until <= Date.now()
+						)
+							return false;
+						hide(bin, from);
+						pending = undefined;
+						return true;
+					}, ctx);
 				},
 				original: async ({ entry }, ctx) => {
 					const { open, person } = await get(ctx);
@@ -229,7 +354,14 @@ export default defineFacet((host) => {
 				prepare: async (move, ctx) => {
 					const { open, person } = await get(ctx, true);
 					if (!current()) return { status: "stale" };
-					if (pending?.from === conversation && pending.until > Date.now()) return { status: "busy" };
+					if (
+						pending &&
+						pending.until > Date.now() &&
+						(pending.from === conversation ||
+							pending.remove?.target === conversation ||
+							pending.retry?.target === conversation)
+					)
+						return { status: "busy" };
 					const ticket = uuidv7();
 					pending = { from: conversation, ticket, until: Date.now() + 30000 };
 					let prepared = false;
@@ -238,7 +370,39 @@ export default defineFacet((host) => {
 							const record = await tx.conversation(id);
 							if (!record || record.owner) return "stale" as const;
 							const ledger = await tx.doc(Ledger);
-							const entry = move.kind !== "visit" ? await at(tx, conversation, move.entry) : undefined;
+							const bin = await tx.doc(Trash);
+							const cut =
+								move.kind === "remove" ? await deletion(tx, conversation, person, move.plan) : undefined;
+							if (cut && move.kind === "remove") {
+								const { plan } = cut;
+								if (
+									plan.stamp !== move.plan.stamp ||
+									plan.tail !== move.plan.tail ||
+									plan.permanent !== move.plan.permanent ||
+									!current() ||
+									pending?.ticket !== ticket
+								)
+									return "stale" as const;
+								if (!(await idle(tx, plan.target)))
+									throw forbidden("该分支仍在运行或有消息排队，请先停止或等它完成。");
+								if (plan.target !== conversation) {
+									hide(bin, plan.target);
+									return "removed" as const;
+								}
+								if (plan.permanent) {
+									for (const deleted of bin.hidden) {
+										if (!(await idle(tx, deleted)))
+											throw forbidden("最近删除中仍有分支在运行或排队。请先恢复该分支并停止任务。");
+									}
+									return "permanent" as const;
+								}
+							}
+							const entry =
+								move.kind === "visit"
+									? undefined
+									: move.kind === "remove"
+										? cut?.item
+										: await at(tx, conversation, move.entry);
 							if (move.kind === "fork") owned(entry, person);
 							const retry = move.kind === "regenerate" ? await question(tx, id, move.entry, person) : undefined;
 							if (move.kind === "regenerate") {
@@ -258,34 +422,49 @@ export default defineFacet((host) => {
 									thinkingLevel: choice?.thinking ?? null,
 								});
 							};
-							if (move.kind === "visit") {
-								const key = move.target;
-								if (key === conversation || (key !== ROOT_MAIN && !ledger.links.some((e) => e.child === key)))
+							let visit = move.kind === "visit" ? move.target : undefined;
+							if (cut) {
+								if (!cut.previous) visit = cut.keys.filter((k) => k !== conversation).at(-1);
+								else {
+									const version = treeOf(await list(tx)).versions.get(cut.plan.entry);
+									if (version)
+										visit = (version.group[version.index - 1] ?? version.group[version.index + 1])?.key;
+								}
+							}
+							if (visit) {
+								if (
+									visit === conversation ||
+									bin.hidden.includes(visit) ||
+									(visit !== ROOT_MAIN && !ledger.links.some((e) => e.child === visit))
+								)
 									return "stale" as const;
-								const target = await tx.conversation(conversationId(key));
+								const target = await tx.conversation(conversationId(visit));
 								if (!target || target.owner) return "stale" as const;
 								await applyChoice(target.id);
-								return key;
+								return visit;
 							}
+							if (!entry) return "stale" as const;
 							// 重答保留原问题本身及当时的提及快照、聊天摘要，编辑则从问题之前分叉。
 							const previous =
+								cut?.previous ??
 								retry?.input ??
-								(await tx.scanEntries({ conversationId: id, maxEntryId: (move.entry - 1) as EntryId }, 1))
+								(await tx.scanEntries({ conversationId: id, maxEntryId: (entry.id - 1) as EntryId }, 1))
 									.items[0];
 							const anchor = previous?.id ?? 0;
 							// 变体前可能夹有通知。保留实际分叉点，版本仍按最初那条消息归组。
-							const source = conversationKey(entry!.conversationId);
+							const source = conversationKey(entry.conversationId);
+							const isAnswer = !!retry || !!cut?.answer;
 							const parent = ledger.links.find((e) => e.child === source);
 							const parentIsAnswer =
 								parent && (await at(tx, parent.base, parent.original))?.kind === "pi.assistant";
 							const point =
 								parent &&
-								parentIsAnswer === !!retry &&
-								(await replacement(tx, parent, !!retry))?.id === move.entry
+								parentIsAnswer === isAnswer &&
+								(await replacement(tx, parent, isAnswer))?.id === entry.id
 									? parent
 									: undefined;
 							const base = point?.base ?? source;
-							const original = point?.original ?? move.entry;
+							const original = point?.original ?? entry.id;
 							const options = { ownership: { kind: "ownerless" } } as const;
 							const fork = previous
 								? await tx.forkConversation(id, previous.id, options)
@@ -295,10 +474,16 @@ export default defineFacet((host) => {
 							ledger.links.push({ base, child, anchor, original });
 							return child;
 						}, ctx);
+						if (result === "removed") return { status: "removed" };
 						if (result === "confirm") return { status: "confirm" };
 						if (result === "running") return { status: "running" };
 						if (result === "stale") return { status: "stale" };
 						if (!current() || pending?.ticket !== ticket) return { status: "stale" };
+						if (result === "permanent") {
+							prepared = true;
+							return { status: "permanent", ticket };
+						}
+						if (move.kind === "remove") pending.remove = { target: result, person, tail: move.plan.tail };
 						if (move.kind === "regenerate") pending.retry = { target: result, person };
 						prepared = true;
 						return { status: "ready", target: result, ticket };
