@@ -48,6 +48,21 @@ after(async () => {
 });
 
 const final = '[data-transcript-answer="final"]';
+// 编辑器挂载后会自动定位光标。全选和替换在同一次浏览器调用里完成，避免两步之间选区被折叠。
+async function replaceDraft(b, text) {
+	const field = '[data-branch-page="edit"] [data-message]';
+	await b.wait(`document.querySelector('${field}')?.textContent.length > 0`);
+	assert.ok(
+		await b.evaluate(`(()=>{
+		const el=document.querySelector('${field}');
+		el.focus();
+		window.getSelection().selectAllChildren(el);
+		return document.execCommand('insertText', false, ${JSON.stringify(text)});
+	})()`),
+	);
+	assert.equal(await b.evaluate(`document.querySelector('${field}').textContent`), text);
+}
+
 async function session(t, plugins = [plugin], models = provider) {
 	const page = await openPage(
 		{
@@ -495,10 +510,7 @@ export default defineFacet((_,self)=>{for(const id of ["first","second"])compose
 	await click("[data-branch-edit]");
 	const field = '[data-branch-page="edit"] [data-message]';
 	await b.settled(field);
-	await b.evaluate(
-		`{const el=document.querySelector('${field}');el.focus();window.getSelection().selectAllChildren(el);}`,
-	);
-	await b.call("Input.insertText", { text: "ready" });
+	await replaceDraft(b, "ready");
 	await b.size({ ...PHONE, height: 495 });
 	await wait(`!!document.querySelector('[data-branch-page] [data-keyboard-up] [data-message]:focus')`);
 	await b.settled("[data-branch-save]");
@@ -535,10 +547,7 @@ test("分支切换已提交但响应丢失时只恢复编辑稿，不自动重�
 	await send("original", "see original;");
 	await action(0, "edit");
 	await b.settled("[data-branch-save]");
-	await b.evaluate(
-		`{const el=document.querySelector('[data-branch-page] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
-	);
-	await b.call("Input.insertText", { text: "amended" });
+	await replaceDraft(b, "amended");
 	await click("[data-branch-save]");
 	await b.wait(
 		`document.querySelector('[data-main-foot] [data-message]')?.textContent==='amended' && document.querySelector('[data-branch-notice]')?.textContent.includes('重发未确认')`,
@@ -1292,10 +1301,7 @@ test("失败后改过正文仍建分支，新分支失败时也能原地重试",
 	await wait(failed);
 	await action(0, "edit");
 	await b.settled("[data-branch-save]");
-	await b.evaluate(
-		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
-	);
-	await b.call("Input.insertText", { text: "interrupt" });
+	await replaceDraft(b, "interrupt");
 	await click("[data-branch-save]");
 	await wait(`document.querySelector('[data-transcript-user]')?.textContent.includes('interrupt')&&${failed}`);
 	await click("[data-branch-retry]");
@@ -1438,10 +1444,7 @@ test("失败后把提及改成同样的文字也算修改，会新建分支", as
 	await wait(failed);
 	await action(0, "edit");
 	await b.settled("[data-branch-save]");
-	await b.evaluate(
-		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
-	);
-	await b.call("Input.insertText", { text: "flaky @Tester end" });
+	await replaceDraft(b, "flaky @Tester end");
 	await click("[data-branch-save]");
 	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('2 / 2')`);
 	await api(server, as, target, async (remote, ctx) => assert.equal((await remote.list({}, ctx)).edges.length, 1));
@@ -1484,10 +1487,7 @@ test("上传附件后原样重发保留原提问，删除附件才新建分支",
 	assert.notEqual(first.task, second.task);
 	assert.deepEqual((await catalog()).edges, []);
 	await open();
-	await b.evaluate(
-		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
-	);
-	await b.call("Input.insertText", { text: "flaky file " });
+	await replaceDraft(b, "flaky file ");
 	await click("[data-branch-save]");
 	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
 	assert.equal((await catalog()).edges.length, 1);
