@@ -11,6 +11,7 @@ import {
 	useAction,
 } from "@earendil-works/pi-roam/v1/web";
 import { memo, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { columnOf, type Spot, spotOf } from "./anchor.ts";
 import type { Branches, Unfinished } from "./contract.ts";
 import type { treeOf } from "./tree.ts";
 import styles from "./web.module.css";
@@ -20,7 +21,7 @@ type Row = { entry: number; kind: "own" | "other" | "answer"; root: HTMLElement 
 function useRows(dock: Element | null) {
 	const [rows, setRows] = useState<Row[]>([]);
 	useLayoutEffect(() => {
-		const column = dock?.parentElement?.parentElement?.parentElement;
+		const column = columnOf(dock);
 		if (!column) return;
 		const sync = () => {
 			const scroller = column.querySelector("[data-transcript-scroller]");
@@ -79,7 +80,7 @@ type Props = {
 	tree: ReturnType<typeof treeOf>;
 	busy: boolean;
 	open: (entry: number, kind: "edit" | "recall" | "actions") => void;
-	visit: (key: ConversationKey) => void;
+	visit: (key: ConversationKey, spot?: Spot) => void;
 	regenerate: (entry: number) => void;
 	failed: Unfinished | undefined;
 	retry: (failed: Unfinished) => void;
@@ -234,14 +235,14 @@ export const Rows = memo(function Rows({
 							</button>
 						)}
 						{version && (
-							<span className={styles.versions} title={answer ? "回答版本" : "消息版本"}>
+							<span className={styles.versions} title={answer ? "回答版本" : "消息版本"} data-branch-versions="">
 								<button
 									type="button"
 									title="上一个版本"
 									aria-label="上一个版本"
 									disabled={busy || !previous}
 									data-branch-prev=""
-									onClick={() => previous && visit(previous.key)}
+									onClick={(e) => previous && visit(previous.key, spotOf(e.currentTarget, previous.entry))}
 								>
 									<ChevronLeftIcon />
 								</button>
@@ -254,7 +255,7 @@ export const Rows = memo(function Rows({
 									aria-label="下一个版本"
 									disabled={busy || !next}
 									data-branch-next=""
-									onClick={() => next && visit(next.key)}
+									onClick={(e) => next && visit(next.key, spotOf(e.currentTarget, next.entry))}
 								>
 									<ChevronRightIcon />
 								</button>

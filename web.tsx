@@ -43,6 +43,7 @@ import {
 	useState,
 	useSyncExternalStore,
 } from "react";
+import { handSpot, type Spot, useLanding } from "./anchor.ts";
 import { Branches, type Catalog, type Message, type Move, type Plan, type Retry, type Unfinished } from "./contract.ts";
 import { Library, Removal } from "./library.tsx";
 import { branches } from "./plugin.ts";
@@ -285,13 +286,14 @@ type Editing = { entry: number; message: Message; task: number };
 type Page =
 	| { kind: "tree" }
 	| { kind: "remove"; plan: Plan }
-	| { kind: "visit"; target: ConversationKey }
+	| { kind: "visit"; target: ConversationKey; spot?: Spot | undefined }
 	| { kind: "regenerate"; entry: number }
 	| ({ kind: "actions" | "recall" } & Editing);
 const SHEET = "branches";
 const Panel = memo(function Panel(props: Controls) {
 	const { session, conversation, api, generate, configure, stop, running, failure, latest, person } = props;
-	const box = inbox(useHost());
+	const host = useHost();
+	const box = inbox(host);
 	const [issue, setIssue] = useState<string>();
 	const [restored, setRecipient] = useState<{ to: Message["to"]; latest: number }>();
 	const recipient = restored?.latest === latest ? restored.to : undefined;
@@ -306,6 +308,7 @@ const Panel = memo(function Panel(props: Controls) {
 	const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
 	const [editing, setEditing] = useState<Editing>();
 	const dock = anchor?.closest("[data-main-foot]") ?? null;
+	useLanding(`${person}/${session}/${conversation}`, dock);
 	const field = Field.useActions();
 	const [catalog, setCatalog] = useState<Catalog>({ edges: [], hidden: [], root: "", recent: [], tips: [] });
 	const tree = useMemo(() => treeOf(catalog, conversation), [catalog, conversation]);
@@ -413,7 +416,7 @@ const Panel = memo(function Panel(props: Controls) {
 		prompt.addEventListener("keydown", key);
 		return () => prompt.removeEventListener("keydown", key);
 	}, [dock, blocked, field]);
-	const move = async (action: Move, transfer?: Delivery) => {
+	const move = async (action: Move, transfer?: Delivery, spot?: Spot) => {
 		setIssue(undefined);
 		const result = await change.run(async (ctx) => {
 			let next = await api.prepare(action, ctx);
@@ -464,6 +467,7 @@ const Panel = memo(function Panel(props: Controls) {
 				setTimeout(() => resolve(false), 15000);
 				setTimeout(() => box.delete(key), 300000);
 			}
+			handSpot(host, key, spot);
 			try {
 				const changed = await activate.run((c) => configure.setMain({ conversation: target }, c));
 				if (changed.kind !== "done") throw new Error(changed.kind === "busy" ? "正在切换分支" : changed.error);
@@ -471,6 +475,7 @@ const Panel = memo(function Panel(props: Controls) {
 			} catch (error) {
 				// 响应丢失时，服务器可能已经切换。保留交接供新输入框取回，禁止重发。
 				resolve(false);
+				handSpot(host, key);
 				// 切换成功后，新主对话的第一次操作自然接替占位。只在失败时主动解除。
 				await api.unlock({ ticket }, ctx).catch(() => {});
 				throw error;
@@ -523,13 +528,13 @@ const Panel = memo(function Panel(props: Controls) {
 			{ resend: true, message: { ...edited.message, parts: [...parts] } },
 		);
 	};
-	const visit = (target: ConversationKey) => {
+	const visit = (target: ConversationKey, spot?: Spot) => {
 		if (running) {
-			setPage({ kind: "visit", target });
+			setPage({ kind: "visit", target, spot });
 			sheet.open(SHEET);
 			return;
 		}
-		void move({ kind: "visit", target });
+		void move({ kind: "visit", target }, undefined, spot);
 	};
 	const link = useChannel();
 	useLayoutEffect(() => {
@@ -654,7 +659,7 @@ type SheetProps = Pick<Controls, "conversation" | "running"> & {
 	tree: ReturnType<typeof treeOf>;
 	page: Page;
 	visit: (target: ConversationKey) => void;
-	move: (action: Move, transfer?: Delivery) => Promise<void>;
+	move: (action: Move, transfer?: Delivery, spot?: Spot) => Promise<void>;
 	busy: boolean;
 	close: () => void;
 };
@@ -680,7 +685,11 @@ function SheetBody({
 		return (
 			<>
 				<p>切换分支会停止当前回答，已执行的操作不会回滚。</p>
-				<Confirm {...{ busy, close }} label="停止并切换" confirm={() => move(page)} />
+				<Confirm
+					{...{ busy, close }}
+					label="停止并切换"
+					confirm={() => move({ kind: "visit", target: page.target }, undefined, page.spot)}
+				/>
 			</>
 		);
 	if (page.kind === "regenerate")

@@ -119,7 +119,7 @@ async function session(t, plugins = [plugin], models = provider) {
 		await wait(`document.querySelectorAll('[data-branch-${type}]').length>${i}`);
 		await b.evaluate(`document.querySelectorAll('[data-branch-${type}]')[${i}].click()`);
 	};
-	const edit = async (i, old, extra, expect) => {
+	const edit = async (i, old, extra, expect, enter = false) => {
 		await action(i, "edit");
 		await wait(`document.querySelector('[data-branch-page="edit"] [data-message]')?.textContent.includes('${old}')`);
 		await b.settled("[data-branch-save]");
@@ -132,7 +132,8 @@ async function session(t, plugins = [plugin], models = provider) {
 			`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();const sel=window.getSelection();sel.selectAllChildren(el);sel.collapseToEnd()}`,
 		);
 		await b.call("Input.insertText", { text: extra });
-		await click("[data-branch-save]");
+		if (enter) await b.enter();
+		else await click("[data-branch-save]");
 		await answer(expect);
 	};
 	await wait(`!!document.querySelector('[data-branch-tree]')`);
@@ -458,7 +459,8 @@ test("历史分页后能改最早一屏的消息，不携带之后的聊天内�
 	await edit(1, "before", "Z", "see head|beforeZ; tools=0; saved=false; answers=1");
 	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 2);
 	await click("[data-branch-prev]:enabled");
-	await wait(`document.body.innerText.includes('later 55')`);
+	// 切换后停在分叉处，后文在屏幕外，innerText 读不到。
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')&&document.body.textContent.includes('later 55')`);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
@@ -1488,6 +1490,248 @@ test("上传附件后原样重发保留原提问，删除附件才新建分支",
 	await click("[data-branch-save]");
 	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
 	assert.equal((await catalog()).edges.length, 1);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+// 版本切换后的停留位置。长对话两边都有上百条后文，分叉点不在 Roam 打开对话时取回的最新一页里。
+const chats = async ({ server, as, target, b }, name, count, lines = 1) => {
+	const conversation = await b.evaluate(`document.querySelector('[data-transcript]').dataset.transcript`);
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, { ...target, conversation }), "send");
+		for (let i = 0; i < count; i++) {
+			const text = Array.from({ length: lines }, () => `${name} ${i};`).join("\n");
+			await sender.submit({ parts: [text], to: "people", whenBusy: "steer", requestId: `${name}-${i}` }, ctx);
+		}
+	}, context);
+	return conversation;
+};
+// 切换按钮相对滚动区顶边的位置、是否在可视范围内，以及滚动区离末尾的距离。
+const spot = (b, kind = "actions") =>
+	b.evaluate(`(()=>{
+		const list=document.querySelector('[data-transcript-scroller]');
+		const view=list.getBoundingClientRect();
+		const box=Array.from(list.querySelectorAll('[data-branch-${kind}]')).find(el=>el.querySelector('[data-branch-prev]'))
+			?.querySelector('[data-branch-prev]').getBoundingClientRect();
+		return {
+			conversation:list.closest('[data-transcript]').dataset.transcript,
+			top:box&&Math.round(box.top-view.top),
+			shown:!!box&&box.top>=view.top&&box.bottom<=view.bottom,
+			end:Math.round(list.scrollHeight-list.clientHeight-list.scrollTop),
+			held:'restoring' in list.dataset||'scrollWanted' in list.dataset,
+			url:location.href,
+			history:history.length,
+		};
+	})()`);
+const rest = (b) =>
+	b.evaluate(`new Promise(done=>{
+		let last,still=0;const start=performance.now();
+		const step=()=>{
+			const list=document.querySelector('[data-transcript-scroller]');
+			const now=list&&[list.closest('[data-transcript]').dataset.transcript,list.scrollTop,list.scrollHeight,'restoring' in list.dataset].join();
+			still=now&&now===last&&!('restoring' in list.dataset)?still+1:0;last=now;
+			if(still>=45||performance.now()-start>20000)done(true);else requestAnimationFrame(step);
+		};
+		step();
+	})`);
+// 末尾只保留最新的行，先像读者一样往上翻到切换按钮，再把它停在距顶边 top 像素处。
+const scrollTo = async (b, selector, top) => {
+	assert.ok(
+		await b.evaluate(`new Promise(done=>{
+			let tries=0;
+			const step=()=>{
+				const list=document.querySelector('[data-transcript-scroller]');
+				const box=list.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
+				const gap=box&&box.top-list.getBoundingClientRect().top-${top};
+				if(box&&Math.abs(gap)<1||++tries>300)return done(!!box);
+				list.dispatchEvent(new WheelEvent('wheel',{deltaY:-1,bubbles:true}));
+				list.scrollTop+=box?gap:-400;
+				requestAnimationFrame(()=>requestAnimationFrame(step));
+			};
+			step();
+		})`),
+		selector,
+	);
+	await rest(b);
+};
+const arrow = async (page, direction, conversation) => {
+	await page.wait(`!!document.querySelector('[data-branch-${direction}]:enabled')`);
+	await page.b.evaluate(`document.querySelector('[data-branch-${direction}]:enabled').click()`);
+	await page.b.wait(
+		`document.querySelector('[data-transcript]')?.dataset.transcript===${JSON.stringify(conversation)}&&!!document.querySelector('[data-transcript-scroller]')`,
+	);
+	await rest(page.b);
+	return spot(page.b);
+};
+const stays = (before, now) => {
+	assert.ok(now.shown, JSON.stringify(now));
+	assert.ok(Math.abs(now.top - before.top) <= 2, JSON.stringify({ before, now }));
+	assert.equal(now.held, false);
+	assert.equal(now.url, before.url);
+	assert.equal(now.history, before.history);
+};
+
+test("长对话用版本箭头来回比较，分叉点留在原位置，后文能一直读到末尾", async (t) => {
+	const page = await session(t);
+	const { b, server, send, answer, wait, snap, click } = page;
+	for (const word of ["a", "b", "c", "d", "e", "f"]) await send(word, `${word};`);
+	await send("fork", "|fork;");
+	const editable = `Array.from(document.querySelectorAll('[data-branch-actions]')).at(-1)`;
+	await wait(`!!${editable}?.querySelector('[data-branch-edit]:enabled')`);
+	const count = await b.evaluate(`document.querySelectorAll('[data-branch-edit]').length`);
+	// 插入多行文字会移动保存按钮，用键盘提交，不依赖重排中的坐标。
+	await page.edit(count - 1, "fork", `B${" long".repeat(150)}`, "|forkB long", true);
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	const second = await chats(page, "right", 130);
+	await wait(`document.body.textContent.includes('right 129;')`);
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await answer("|fork;");
+	await wait(`!!document.querySelector('[data-branch-next]:enabled')`);
+	const first = await chats(page, "left", 130);
+	await wait(`document.body.textContent.includes('left 129;')`);
+	// 刷新后页面不再留有两边的记录，目标对话重新取回时只有末尾一页。
+	await b.reload();
+	await wait(
+		`document.body.textContent.includes('left 129;')&&!!document.querySelector('[data-branch-tree]:enabled')`,
+	);
+	await scrollTo(b, "[data-branch-next]", 260);
+	const before = await spot(b);
+	assert.ok(before.shown);
+	await snap("anchor-before");
+	for (const [direction, conversation] of [
+		["next", second],
+		["prev", first],
+		["next", second],
+	]) {
+		const now = await arrow(page, direction, conversation);
+		await snap(`anchor-${direction}`);
+		if (process.env.BRANCH_SHOT) console.log("position", JSON.stringify({ before, now }));
+		stays(before, now);
+	}
+	// Roam 只取回分叉点附近和末尾，中间的缺口在读者往下翻时自动补上，不用手动点。
+	assert.ok(await b.evaluate(`!!document.querySelector('[data-transcript-gap]')`));
+	const texts = await b.evaluate(`new Promise(done=>{
+		const list=document.querySelector('[data-transcript-scroller]');
+		const seen=new Set();let still=0;let tries=0;
+		const step=()=>{
+			for(const row of list.querySelectorAll('[data-transcript-user]'))
+				for(const text of row.textContent.match(/right \\d+;/g)??[])seen.add(text);
+			still=list.scrollHeight-list.clientHeight-list.scrollTop<2&&!list.querySelector('[data-transcript-gap]')?still+1:0;
+			if(still>20||++tries>1500)return done([...seen]);
+			list.dispatchEvent(new WheelEvent('wheel',{deltaY:1,bubbles:true}));
+			list.scrollTop+=300;
+			requestAnimationFrame(step);
+		};
+		step();
+	})`);
+	assert.deepEqual(texts.sort(), Array.from({ length: 130 }, (_, i) => `right ${i};`).sort());
+	assert.equal((await spot(b)).end, 0);
+
+	// 从列表选分支仍进入末尾。
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await b.wait(`document.querySelector('[data-transcript]')?.dataset.transcript===${JSON.stringify(first)}`);
+	await wait(
+		`document.body.textContent.includes('left 129;')&&!!document.querySelector('[data-branch-tree]:enabled')`,
+	);
+	await rest(b);
+	assert.equal((await spot(b)).end, 0);
+
+	// 定位尚未完成时读者已经开始滚动，不能再把他拉走。
+	await scrollTo(b, "[data-branch-next]", 260);
+	const taken = await b.evaluate(`new Promise(done=>{
+		document.querySelector('[data-branch-next]:enabled').click();
+		const row=(list)=>{
+			const top=list.getBoundingClientRect().top;
+			const el=Array.from(list.querySelectorAll('[data-row-key]')).find(el=>el.getBoundingClientRect().top>top+80);
+			return {el,top:el.getBoundingClientRect().top};
+		};
+		const step=()=>{
+			const list=document.querySelector('[data-transcript="${second}"] [data-transcript-scroller]');
+			if(!list?.dataset.scrollWanted)return requestAnimationFrame(step);
+			list.dispatchEvent(new WheelEvent('wheel',{deltaY:-1,bubbles:true}));
+			list.scrollTop-=500;
+			// 各行的按钮正在插入，等浏览器补偿完行高再记位置。
+			setTimeout(()=>{
+				const {el,top}=row(list);
+				setTimeout(()=>done({
+					moved:Math.round(el.getBoundingClientRect().top-top),
+					held:'restoring' in list.dataset||'scrollWanted' in list.dataset,
+				}),1500);
+			},100);
+		};
+		step();
+	})`);
+	assert.ok(Math.abs(taken.moved) <= 2, JSON.stringify(taken));
+	assert.equal(taken.held, false);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("手机上比较比屏幕高的回答，停止运行后切换也留在分叉处", async (t) => {
+	const page = await session(t);
+	const { b, server, send, wait, click, snap } = page;
+	await b.size(PHONE);
+	for (const word of ["a", "b", "c"]) await send(word, `${word};`);
+	// 回答转述全部成员聊天，比屏幕高，切换按钮在回答末尾。
+	await chats(page, "long", 40);
+	await send("ask", "PM: long 39;");
+	const retry = `Array.from(document.querySelectorAll('${final}')).at(-1)?.querySelector('[data-branch-regenerate]:enabled')`;
+	await wait(`!!${retry}`);
+	const first = await b.evaluate(`document.querySelector('[data-transcript]').dataset.transcript`);
+	await b.evaluate(`${retry}.click()`);
+	await wait(`!!document.querySelector('[data-branch-answer] [data-branch-prev]:enabled')`);
+	const second = await chats(page, "after", 60);
+	await wait(`document.body.textContent.includes('after 59;')`);
+	// 成员聊天随下一条输入转给 Pi，先收下，模拟模型才认得出 wait。
+	await send("more", "PM: after 59;");
+	await send("wait");
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	await scrollTo(b, "[data-branch-answer] [data-branch-prev]", 300);
+	const before = await spot(b, "answer");
+	await b.evaluate(`document.querySelector('[data-branch-answer] [data-branch-prev]:enabled').click()`);
+	await b.settled("[data-branch-confirm]");
+	await click("[data-branch-confirm]");
+	await b.wait(`document.querySelector('[data-transcript]')?.dataset.transcript===${JSON.stringify(first)}`);
+	await rest(b);
+	const back = await spot(b, "answer");
+	await snap("anchor-phone");
+	// 第一版之后没有内容，按钮可能到不了原来的高度，但必须可见。
+	assert.ok(back.shown, JSON.stringify({ before, back }));
+	assert.ok(
+		await b.evaluate(
+			`document.querySelector('[data-branch-answer] [data-branch-next]').closest('[data-row-key]').offsetHeight>innerHeight`,
+		),
+	);
+	const again = await arrow(page, "next", second);
+	const now = await spot(b, "answer");
+	assert.ok(now.shown && Math.abs(now.top - back.top) <= 2, JSON.stringify({ back, again, now }));
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("箭头切到撤回后没有发言的版本时进入末尾，不占住滚动区", async (t) => {
+	const page = await session(t);
+	const { b, server, send, edit, action, click, wait, answer } = page;
+	await send("one", "see one;");
+	await send("two", "see one|two;");
+	await action(1, "recall");
+	await click("[data-branch-confirm]");
+	await wait(`document.querySelector('[data-main-foot] [data-message]')?.textContent==='two'`);
+	const empty = await b.evaluate(`document.querySelector('[data-transcript]').dataset.transcript`);
+	await click("[data-branch-tree]");
+	await click('[data-branch-target="1"]');
+	await answer("see one|two;");
+	await edit(1, "two", "B", "see one|twoB;");
+	await click("[data-branch-prev]:enabled");
+	await b.wait(`document.querySelector('[data-transcript]')?.dataset.transcript===${JSON.stringify(empty)}`);
+	await answer("see one;");
+	await rest(b);
+	const now = await spot(b);
+	assert.equal(now.end, 0);
+	assert.equal(now.held, false);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
