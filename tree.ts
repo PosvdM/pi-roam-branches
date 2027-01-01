@@ -6,6 +6,7 @@ export type Version = { entry: number; key: ConversationKey };
 type TreeRow = { key: ConversationKey; index: number; edge?: Edge };
 export type Branch = {
 	entry: number;
+	position: number;
 	text: string;
 	answer: boolean;
 	children: Branch[];
@@ -14,8 +15,9 @@ export type Branch = {
 	target?: ConversationKey;
 };
 
-function branch(entry: number, text: string, answer: boolean): Branch {
-	return { entry, text, answer, children: [], active: false };
+function branch(entry: number, text: string, answer: boolean, anchor = 0): Branch {
+	// 未完成的重答没有消息编号，但锚点之后的记录仍属于这个版本。
+	return { entry, position: entry || anchor + 1, text, answer, children: [], active: false };
 }
 
 export function treeOf({ edges, hidden, root, recent, tips }: Catalog, current?: ConversationKey) {
@@ -35,7 +37,7 @@ export function treeOf({ edges, hidden, root, recent, tips }: Catalog, current?:
 			group = [add(edge.base, branch(edge.original, edge.before, edge.answer))];
 			points.set(edge.original, group);
 		}
-		group.push(add(edge.child, branch(edge.replacement, edge.after, edge.answer)));
+		group.push(add(edge.child, branch(edge.replacement, edge.after, edge.answer, edge.anchor)));
 		rows.push({ key: edge.child, index: i + 1, edge });
 	}
 
@@ -46,9 +48,9 @@ export function treeOf({ edges, hidden, root, recent, tips }: Catalog, current?:
 	for (const row of rows) {
 		const { key, edge } = row;
 		let node = (edge && tails.get(edge.parent)) ?? start;
-		while (edge && node !== start && (!node.entry || node.entry > edge.anchor)) node = parents.get(node)!;
+		while (edge && node !== start && node.position > edge.anchor) node = parents.get(node)!;
 		// 一个对话可以有多个分叉点。由后向前编辑时，记录顺序仍以消息在对话中的位置为准。
-		for (const next of own.get(key)?.sort((a, b) => a.entry - b.entry) ?? []) {
+		for (const next of own.get(key)?.sort((a, b) => a.position - b.position) ?? []) {
 			parents.set(next, node);
 			node.children.push(next);
 			node = next;

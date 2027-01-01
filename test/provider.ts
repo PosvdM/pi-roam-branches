@@ -19,6 +19,7 @@ function provider() {
 	let flaky = 0;
 	let paused = 0;
 	let broken = false;
+	let regenerations = 0;
 	return {
 		...faux.provider,
 		streamSimple(model, context, options) {
@@ -42,6 +43,8 @@ function provider() {
 					return answer("TEST_SUMMARY");
 				if (words.at(-1) === "overflow" && ++requests === 2)
 					return answer("", { stopReason: "error", errorMessage: "prompt is too long" });
+				if (words.at(-1) === "unanswered" && ++regenerations === 2)
+					return answer("", { stopReason: "error", errorMessage: "Interrupted" });
 				if (words.at(-1) === "interrupt" && !retry) {
 					retry = true;
 					return answer("", { stopReason: "error", errorMessage: "Interrupted" });
@@ -61,7 +64,7 @@ function provider() {
 						await new Promise((resolve) => setTimeout(resolve, 3000));
 						return answer("", { stopReason: "error", errorMessage: "fetch failed" });
 					};
-				if (words.at(-1) === "wait" || (words.at(-1) === "pause" && ++paused <= 2))
+				if (words.at(-1) === "wait" || (words.at(-1) === "pause" && ++paused <= (words.length === 1 ? 2 : 1)))
 					return async () => {
 						await new Promise((resolve) => {
 							if (options.signal.aborted) resolve(undefined);

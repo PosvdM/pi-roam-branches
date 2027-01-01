@@ -116,7 +116,7 @@ async function session(t, plugins = [plugin], models = provider) {
 		}
 	};
 	const action = async (i, type) => {
-		await wait(`document.querySelectorAll('[data-branch-${type}]').length>${i}`);
+		await wait(`!!document.querySelectorAll('[data-branch-${type}]')[${i}]?.matches(':enabled')`);
 		await b.evaluate(`document.querySelectorAll('[data-branch-${type}]')[${i}].click()`);
 	};
 	const edit = async (i, old, extra, expect, enter = false) => {
@@ -1117,6 +1117,7 @@ test("删除交接期间旧分支收到新消息，取消删除后可以立即�
 	await wait(
 		`!!window.confirmSwitch && !document.querySelector('${final}') && !!document.querySelector('[data-branch-tree]')`,
 	);
+	await wait(`!!document.querySelector('[data-branch-tree]:disabled')`);
 	await server.host.root(async (ctx) => {
 		const control = await ctx.get(SessionControl, { session: target.session });
 		await control.send(
@@ -1677,7 +1678,7 @@ test("手机上比较比屏幕高的回答，停止运行后切换也留在分�
 	for (const word of ["a", "b", "c"]) await send(word, `${word};`);
 	// 回答转述全部成员聊天，比屏幕高，切换按钮在回答末尾。
 	await chats(page, "long", 40);
-	await send("ask", "PM: long 39;");
+	await send("ask", "long 39;");
 	const retry = `Array.from(document.querySelectorAll('${final}')).at(-1)?.querySelector('[data-branch-regenerate]:enabled')`;
 	await wait(`!!${retry}`);
 	const first = await b.evaluate(`document.querySelector('[data-transcript]').dataset.transcript`);
@@ -1686,7 +1687,7 @@ test("手机上比较比屏幕高的回答，停止运行后切换也留在分�
 	const second = await chats(page, "after", 60);
 	await wait(`document.body.textContent.includes('after 59;')`);
 	// 成员聊天随下一条输入转给 Pi，先收下，模拟模型才认得出 wait。
-	await send("more", "PM: after 59;");
+	await send("more", "after 59;");
 	await send("wait");
 	await wait(`!!document.querySelector('[data-composer-stop]')`);
 	await scrollTo(b, "[data-branch-answer] [data-branch-prev]", 300);
@@ -1732,6 +1733,72 @@ test("箭头切到撤回后没有发言的版本时进入末尾，不占住滚�
 	const now = await spot(b);
 	assert.equal(now.end, 0);
 	assert.equal(now.held, false);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+// 运行中收到的回报先排队，继续时才写入历史。收到回报后仍可能失败或主动停止。
+for (const report of ["interrupt", "pause"]) {
+	test(`排队的子代理回报随重试写入，${report === "pause" ? "主动停止后原样重发" : "再次失败后点重试"}保留原问题`, async (t) => {
+		const { b, server, as, target, send, click, wait, action, answer } = await session(t);
+		await send("slow failure");
+		await wait(`!!document.querySelector('[data-composer-stop]')`);
+		await server.host.root(async (ctx) => {
+			const control = await ctx.get(SessionControl, { session: target.session });
+			await control.send(
+				{
+					conversation: target.conversation,
+					author: { kind: "subagent", conversation: "123", name: "Helper", outcome: "answered" },
+					whenBusy: "steer",
+					requestId: "report",
+					text: report,
+				},
+				ctx,
+			);
+		}, context);
+		await wait(failed);
+		const state = () => api(server, as, target, (remote, ctx) => remote.unfinished({}, ctx));
+		const { entry, task } = await state();
+		assert.ok(entry && task);
+		assert.equal(await api(server, as, target, (remote, ctx) => remote.resume({ entry, task }, ctx)), "started");
+		if (report === "pause") {
+			await wait(`!!document.querySelector('[data-composer-stop]')`);
+			await click("[data-composer-stop]");
+			await wait(`!document.querySelector('[data-composer-stop]')`);
+		} else await b.wait(`document.querySelectorAll('[data-notice="negative"]').length>1`);
+		const interrupted = await state();
+		assert.equal(interrupted.entry, entry);
+		assert.notEqual(interrupted.task, task);
+		if (report === "pause") {
+			await action(0, "edit");
+			await b.settled("[data-branch-save]");
+			await click("[data-branch-save]");
+		} else {
+			await wait(failed);
+			await click("[data-branch-retry]");
+		}
+		await answer(`see slow failure|${report};`);
+		assert.deepEqual(await api(server, as, target, async (remote, ctx) => (await remote.list({}, ctx)).edges), []);
+		assert.deepEqual(b.errors, []);
+		assert.deepEqual(server.errors, []);
+	});
+}
+
+test("重答中断后继续提问再编辑，两条后续都属于未生成回答的分支", async (t) => {
+	const { b, server, send, action, wait, edit, click } = await session(t);
+	await send("unanswered", "see unanswered;");
+	await action(0, "regenerate");
+	await wait(`!!document.querySelector('[data-notice="negative"]')`);
+	await send("more", "see unanswered|more;");
+	await edit(1, "more", "!", "see unanswered|more!;");
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===3`);
+	assert.equal(
+		await b.evaluate(
+			`document.querySelector('[data-branch-joint="0"]')?.closest('li').querySelectorAll('[data-branch-target]').length`,
+		),
+		2,
+	);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

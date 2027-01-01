@@ -212,9 +212,9 @@ function useIncoming(
 ) {
 	const box = inbox(useHost());
 
-	const { run } = useAction(send);
-	const start = useAction(generate).run;
-	const { overlap } = useAction(api);
+	const { run, pending: sending } = useAction(send);
+	const { run: start, pending: starting } = useAction(generate);
+	const { overlap, pending: finishing } = useAction(api);
 	useEffect(() => {
 		const key = `${person}/${session}/${conversation}`;
 		const item = box.get(key);
@@ -279,6 +279,8 @@ function useIncoming(
 		send,
 		session,
 	]);
+	// 主对话已切换时，删除或重答可能还在等确认，分支按钮须等交接完成再启用。
+	return sending || starting || finishing;
 }
 
 // task 记录打开编辑框时已失败或停止的运行，过期后不能改为新建分支。
@@ -298,7 +300,7 @@ const Panel = memo(function Panel(props: Controls) {
 	const [restored, setRecipient] = useState<{ to: Message["to"]; latest: number }>();
 	const recipient = restored?.latest === latest ? restored.to : undefined;
 	const [revision, refreshList] = useReducer((n: number) => n + 1, 0);
-	useIncoming(props, setIssue, refreshList, setRecipient);
+	const incoming = useIncoming(props, setIssue, refreshList, setRecipient);
 	const place = useWorkspace(session, ["info"]);
 	const info = place.kind === "ready" ? place.held.data.info : undefined;
 	const parent = useWorkspace(info?.parent ?? undefined, []);
@@ -320,7 +322,7 @@ const Panel = memo(function Panel(props: Controls) {
 	const halt = useAction(stop);
 	const resume = useAction(generate);
 	const { overlap } = useAction(api);
-	const busy = change.pending || read.pending || resume.pending;
+	const busy = incoming || change.pending || read.pending || resume.pending;
 	const [known, setFailed] = useState<Unfinished>();
 	const failed = failure && known?.task === failure && !known.stopped ? known : undefined;
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 重试未启动时重新核对失败的提问。

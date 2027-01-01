@@ -115,8 +115,8 @@ async function* history(tx: Tx, id: ConversationId, from?: number, forward = fal
 		cursor = page.next;
 	} while (cursor);
 }
-// 只重答本人直接发给 Pi 的问题。聊天行不进入模型；遇到另一轮、插件或他人的输入不能越过去。
-// 不传 answer 时从最新记录开始，查找还没有完整回答的提问。
+// 重新生成会截断后文，不能越过任何输入。原地继续（不传 answer）会保留代理回报和插件通知，
+// 可以越过这些输入找原问题，但遇到另一条成员消息、未知输入、完整回答或重置仍须停下。
 async function question(tx: Tx, id: ConversationId, answer: number | undefined, person: PersonId) {
 	let tools = false;
 	let first = answer !== undefined;
@@ -129,6 +129,7 @@ async function question(tx: Tx, id: ConversationId, answer: number | undefined, 
 		const msg = entry.model?.[0];
 		if (msg?.role === "user") {
 			const author = inputAuthor(entry);
+			if (answer === undefined && author && author.kind !== "person") continue;
 			if (entry.kind === INPUT_ENTRY && author?.kind === "person" && author.person === person)
 				return { input: entry, tools };
 			return;
@@ -627,8 +628,12 @@ export default defineFacet((host) => {
 						const target = await unfinished(tx, id, person);
 						if (target?.entry !== entry) return task ? "stale" : "branch";
 						if (task && target.task !== task) return "stale";
-						// continue 会一并取出排队的消息。由用户先处理队列，避免重试时夹带新提问。
-						if ((await tx.doc(InboxDoc, id)).items.length) return "queued";
+						// continue 会一并取出排队的输入。仅允许代理回报和插件通知，不夹带成员提问或重置。
+						for (const item of (await tx.doc(InboxDoc, id)).items) {
+							if (item.mode === "write") return "queued";
+							const author = inputAuthor(item.entry);
+							if (!author || author.kind === "person") return "queued";
+						}
 						const state = current();
 						if (!state || state.conversations.get(conversation)?.archived) return "stale";
 						if (!(await modelReady(tx, state))) return "model";
