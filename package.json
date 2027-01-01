@@ -1,7 +1,7 @@
 {
 	"name": "pi-roam-branches",
-	"version": "0.2.0",
-	"description": "在主对话里原地编辑或撤回消息，重新生成回答，分别切换版本，删除或恢复分支。",
+	"version": "0.3.0",
+	"description": "编辑或撤回消息，重新生成回答，原地重试中断的提问，在分支树里切换、删除或恢复对话。",
 	"keywords": [
 		"pi-roam-plugin",
 		"pi-roam",
@@ -18,6 +18,7 @@
 		"plugin.ts",
 		"contract.ts",
 		"tree.ts",
+		"anchor.ts",
 		"rows.tsx",
 		"library.tsx",
 		"worker.ts",

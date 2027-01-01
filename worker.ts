@@ -32,7 +32,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-roam/v1/worker";
 import { SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
-import { Branches, type Catalog, type Edge, type Message, type Plan } from "./contract.ts";
+import { Branches, type Catalog, type Edge, type Message, type Plan, type Unfinished } from "./contract.ts";
 import { branches } from "./plugin.ts";
 import { treeOf } from "./tree.ts";
 
@@ -115,10 +115,11 @@ async function* history(tx: Tx, id: ConversationId, from?: number, forward = fal
 		cursor = page.next;
 	} while (cursor);
 }
-// 只重答本人直接发给 Pi 的问题。聊天行不进入模型；遇到另一轮、插件或他人的输入不能越过去。
-async function question(tx: Tx, id: ConversationId, answer: number, person: PersonId) {
+// 重新生成会截断后文，不能越过任何输入。原地继续（不传 answer）会保留代理回报和插件通知，
+// 可以越过这些输入找原问题，但遇到另一条成员消息、未知输入、完整回答或重置仍须停下。
+async function question(tx: Tx, id: ConversationId, answer: number | undefined, person: PersonId) {
 	let tools = false;
-	let first = true;
+	let first = answer !== undefined;
 	for await (const entry of history(tx, id, answer)) {
 		if (first) {
 			if (entry.id !== answer || !answered(entry)) return;
@@ -128,6 +129,7 @@ async function question(tx: Tx, id: ConversationId, answer: number, person: Pers
 		const msg = entry.model?.[0];
 		if (msg?.role === "user") {
 			const author = inputAuthor(entry);
+			if (answer === undefined && author && author.kind !== "person") continue;
 			if (entry.kind === INPUT_ENTRY && author?.kind === "person" && author.person === person)
 				return { input: entry, tools };
 			return;
@@ -136,6 +138,31 @@ async function question(tx: Tx, id: ConversationId, answer: number, person: Pers
 		if (msg?.role === "toolResult" || (msg?.role === "assistant" && msg.content.some((p) => p.type === "toolCall")))
 			tools = true;
 	}
+}
+// 重置和没有可回答的内容不能继续。主动停止可以继续，但不算失败。
+const RESUMABLE: ReadonlySet<string> = new Set([
+	"aborted",
+	"model_error",
+	"no_model",
+	"faulted",
+	"orphaned",
+	"interrupted",
+	"restart_limit",
+	"turn_limit",
+]);
+async function unfinished(tx: Tx, id: ConversationId, person: PersonId): Promise<Unfinished | undefined> {
+	// 自动重连期间 run 仍在，不能再启动一次。
+	const { run, runFailure } = await tx.doc(LiveDoc, id);
+	if (run || !runFailure || !RESUMABLE.has(runFailure.reason)) return;
+	const found = await question(tx, id, undefined, person);
+	return (
+		found && {
+			entry: found.input.id,
+			task: runFailure.taskId,
+			tools: found.tools,
+			stopped: runFailure.reason === "aborted",
+		}
+	);
 }
 // 撤回后可能先有通知。重答如果没有完成，绝不能把下一条问题的回答认成这个版本。
 async function replacement(tx: Tx, link: Link, answer: boolean): Promise<EntryRecord | undefined> {
@@ -148,7 +175,36 @@ async function replacement(tx: Tx, link: Link, answer: boolean): Promise<EntryRe
 		}
 	}
 }
-async function list(tx: Tx): Promise<Catalog> {
+// 只保存访问顺序，不需要给旧分支补写记录。离开已确认的主对话时才记录它，不预先选中切换目标。
+const Recent = defineDoc<{ keys: ConversationKey[] }>({
+	kind: branches.id("recent"),
+	version: 1,
+	scope: "session",
+	initial: () => ({ keys: [] }),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 31,
+});
+async function remember(tx: Tx, key: ConversationKey) {
+	const recent = await tx.doc(Recent);
+	if (recent.keys[0] !== key) recent.keys = [key, ...recent.keys.filter((k) => k !== key)];
+}
+
+// 打开列表时才读末尾摘要。限制读取范围，不把工具参数、中断的半截回答或错误原文当作消息。
+async function tip(tx: Tx, key: ConversationKey): Promise<Catalog["tips"][number]> {
+	const id = conversationId(key);
+	const { run, runFailure } = await tx.doc(LiveDoc, id);
+	const reason = runFailure?.reason;
+	const state = run
+		? "running"
+		: reason === "aborted"
+			? "stopped"
+			: reason && reason !== "reset" && reason !== "nothing_to_answer"
+				? "failed"
+				: "idle";
+	const { items } = await tx.scanEntries({ conversationId: id }, 6);
+	const last = items.find((entry) => words(entry)?.author?.kind === "person" || answered(entry));
+	return { key, state, text: preview(last) };
+}
+async function list(tx: Tx, details = false): Promise<Catalog> {
 	const { links } = await tx.doc(Ledger);
 	const hidden = [...(await tx.doc(Trash)).hidden];
 	const rows: Edge[] = [];
@@ -159,11 +215,11 @@ async function list(tx: Tx): Promise<Catalog> {
 		if (!info) {
 			const initial = await at(tx, base, original);
 			const answer = initial?.kind === "pi.assistant";
-			info = { before: preview(answer ? await at(tx, base, anchor) : initial), answer };
+			info = { before: preview(initial), answer };
 			previews.set(original, info);
 		}
 		const next = await replacement(tx, link, info.answer);
-		const actual = hidden.length ? (await tx.conversation(conversationId(child)))?.parent : undefined;
+		const actual = (await tx.conversation(conversationId(child)))?.parent;
 		rows.push({
 			base,
 			child,
@@ -176,7 +232,12 @@ async function list(tx: Tx): Promise<Catalog> {
 		});
 	}
 	const first = links.length ? (await history(tx, conversationId(ROOT_MAIN), 1, true).next()).value : undefined;
-	return { edges: rows, hidden, root: preview(first || undefined) };
+	const recent = [...(await tx.doc(Recent)).keys];
+	const tips: Catalog["tips"] = [];
+	if (details) {
+		for (const key of available(links, await tx.doc(Trash))) tips.push(await tip(tx, key));
+	}
+	return { edges: rows, hidden, root: preview(first || undefined), recent, tips };
 }
 
 // 回收站只保存分支编号。既有的 links 文档和所有对话记录保持不变。
@@ -268,6 +329,25 @@ export default defineFacet((host) => {
 				const state = settings.value;
 				return state?.known && !state.ended && state.main === conversation ? state : undefined;
 			};
+			// 选模型后设置和 Durable 会先后更新。两者一致才启动，避免发往旧模型。
+			const modelReady = async (tx: Tx, state: NonNullable<ReturnType<typeof current>>) => {
+				const agent = await tx.doc(AgentDoc, id);
+				const choice = state.conversations.get(conversation)?.model ?? state.model;
+				return (
+					!!agent.model &&
+					(!choice ||
+						(agent.model.provider === choice.provider &&
+							agent.model.modelId === choice.model &&
+							(agent.thinkingLevel ?? "off") === choice.thinking))
+				);
+			};
+			// 本对话正在切走、等待删除或等待重答时，其他操作不能插入。
+			const reserved = () =>
+				!!pending &&
+				pending.until > Date.now() &&
+				(pending.from === conversation ||
+					pending.remove?.target === conversation ||
+					pending.retry?.target === conversation);
 			const waitForMain = async (ctx: Context) => {
 				if (!current())
 					await until(
@@ -295,9 +375,9 @@ export default defineFacet((host) => {
 						return result;
 					}, ctx);
 				},
-				list: async (_args, ctx) => {
+				list: async ({ details }, ctx) => {
 					const { open } = await get(ctx);
-					return open.durable.commit(list, ctx);
+					return open.durable.commit((tx) => list(tx, details), ctx);
 				},
 				plan: async (cut, ctx) => {
 					const { open, person } = await get(ctx);
@@ -354,14 +434,7 @@ export default defineFacet((host) => {
 				prepare: async (move, ctx) => {
 					const { open, person } = await get(ctx, true);
 					if (!current()) return { status: "stale" };
-					if (
-						pending &&
-						pending.until > Date.now() &&
-						(pending.from === conversation ||
-							pending.remove?.target === conversation ||
-							pending.retry?.target === conversation)
-					)
-						return { status: "busy" };
+					if (reserved()) return { status: "busy" };
 					const ticket = uuidv7();
 					pending = { from: conversation, ticket, until: Date.now() + 30000 };
 					let prepared = false;
@@ -439,6 +512,7 @@ export default defineFacet((host) => {
 								const target = await tx.conversation(conversationId(visit));
 								if (!target || target.owner) return "stale" as const;
 								await applyChoice(target.id);
+								await remember(tx, conversation);
 								return visit;
 							}
 							if (!entry) return "stale" as const;
@@ -470,6 +544,7 @@ export default defineFacet((host) => {
 							const child = conversationKey(fork.id);
 							await applyChoice(fork.id);
 							ledger.links.push({ base, child, anchor, original });
+							await remember(tx, conversation);
 							return child;
 						}, ctx);
 						if (result === "removed") return { status: "removed" };
@@ -514,22 +589,58 @@ export default defineFacet((host) => {
 							(await tx.doc(InboxDoc, id)).items.length
 						)
 							return false;
-						const agent = await tx.doc(AgentDoc, id);
 						const state = current();
-						if (!state || !valid() || open.closing || state.conversations.get(conversation)?.archived)
+						if (!state || state.conversations.get(conversation)?.archived || !(await modelReady(tx, state)))
 							return false;
-						const choice = state.conversations.get(conversation)?.model ?? state.model;
-						if (
-							!agent.model ||
-							(choice &&
-								(agent.model.provider !== choice.provider ||
-									agent.model.modelId !== choice.model ||
-									(agent.thinkingLevel ?? "off") !== choice.thinking))
-						)
-							return false;
+						if (current() !== state || !valid() || open.closing) return false;
 						pending = undefined;
 						await chat.admit(tx, { type: "continue", requestId: `posvdm.branches/${ticket}` });
 						return true;
+					}, ctx);
+				},
+				unfinished: async (_args, ctx) => {
+					const { open, person } = await get(ctx);
+					return open.durable.commit(
+						async (tx) =>
+							(current() && (await unfinished(tx, id, person))) || {
+								entry: 0,
+								task: 0,
+								tools: false,
+								stopped: false,
+							},
+						ctx,
+					);
+				},
+				// 在同一事务里核对未完成的运行并继续，不追加用户消息。已提交的工具结果留在上下文中。
+				resume: async ({ entry, task }, ctx) => {
+					const { open, person } = await get(ctx, true);
+					const chat = await open.durable.conversation(id, ctx);
+					if (!chat) return "stale";
+					return chat.commit(async (tx) => {
+						const { run, generation } = await tx.doc(LiveDoc, id);
+						if (!current() || open.closing) return "stale";
+						if (run) {
+							if (task) return "stale";
+							if ((await question(tx, id, undefined, person))?.input.id !== entry) return "branch";
+							if (reserved()) return "busy";
+							return generation?.retry || (generation?.attempt ?? 1) > 1 ? "reconnecting" : "running";
+						}
+						const target = await unfinished(tx, id, person);
+						if (target?.entry !== entry) return task ? "stale" : "branch";
+						if (task && target.task !== task) return "stale";
+						// continue 会一并取出排队的输入。仅允许代理回报和插件通知，不夹带成员提问或重置。
+						for (const item of (await tx.doc(InboxDoc, id)).items) {
+							if (item.mode === "write") return "queued";
+							const author = inputAuthor(item.entry);
+							if (!author || author.kind === "person") return "queued";
+						}
+						const state = current();
+						if (!state || state.conversations.get(conversation)?.archived) return "stale";
+						if (!(await modelReady(tx, state))) return "model";
+						if (current() !== state || open.closing) return "stale";
+						if (reserved()) return "busy";
+						await chat.admit(tx, { type: "continue", requestId: `posvdm.branches/retry/${target.task}` });
+						return "started";
 					}, ctx);
 				},
 				fresh: async (_args, ctx) => {

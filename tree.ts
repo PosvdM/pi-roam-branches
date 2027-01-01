@@ -3,63 +3,91 @@ import { ROOT_MAIN } from "@earendil-works/pi-roam/v1/sessions";
 import type { Catalog, Edge } from "./contract.ts";
 
 export type Version = { entry: number; key: ConversationKey };
-export type TreeRow = { key: ConversationKey; depth: number; index: number; edge?: Edge };
+type TreeRow = { key: ConversationKey; index: number; edge?: Edge };
+export type Branch = {
+	entry: number;
+	position: number;
+	text: string;
+	answer: boolean;
+	children: Branch[];
+	active: boolean;
+	row?: TreeRow;
+	target?: ConversationKey;
+};
 
-export function treeOf({ edges, hidden, root }: Catalog) {
+function branch(entry: number, text: string, answer: boolean, anchor = 0): Branch {
+	// 重答未输出时，后续提问的修改版本可能与它共用同一锚点。
+	return { entry, position: entry || (answer ? anchor : anchor + 1), text, answer, children: [], active: false };
+}
+
+export function treeOf({ edges, hidden, root, recent, tips }: Catalog, current?: ConversationKey) {
 	const removed = new Set(hidden);
-	const points = new Map<number, Version[]>();
-	const children = new Map<ConversationKey, TreeRow[]>();
-	const origins = new Map(edges.map((e) => [e.child, e]));
+	const rows: TreeRow[] = [{ key: ROOT_MAIN, index: 0 }];
+	const points = new Map<number, Branch[]>();
+	const own = new Map<ConversationKey, Branch[]>();
+	function add(key: ConversationKey, item: Branch) {
+		const items = own.get(key) ?? [];
+		items.push(item);
+		own.set(key, items);
+		return item;
+	}
 	for (const [i, edge] of edges.entries()) {
-		if (!edge.answer || edge.replacement) {
-			let group = points.get(edge.original);
-			if (!group) {
-				group = [{ entry: edge.original, key: edge.base }];
-				points.set(edge.original, group);
-			}
-			group.push({ entry: edge.replacement, key: edge.child });
+		let group = points.get(edge.original);
+		if (!group) {
+			group = [add(edge.base, branch(edge.original, edge.before, edge.answer))];
+			points.set(edge.original, group);
 		}
-		const list = children.get(edge.base) ?? [];
-		list.push({ key: edge.child, depth: 0, index: i + 1, edge });
-		children.set(edge.base, list);
+		group.push(add(edge.child, branch(edge.replacement, edge.after, edge.answer, edge.anchor)));
+		rows.push({ key: edge.child, index: i + 1, edge });
 	}
-	const rows: TreeRow[] = [];
-	const deleted: TreeRow[] = [];
-	const stack: TreeRow[] = [{ key: ROOT_MAIN, depth: 0, index: 0 }];
-	while (stack.length) {
-		const row = stack.pop()!;
-		const gone = removed.has(row.key);
-		(gone ? deleted : rows).push(row);
-		const list = children.get(row.key) ?? [];
-		for (let n = list.length - 1; n >= 0; n--) {
-			stack.push({ ...list[n]!, depth: row.depth + (gone ? 0 : 1) });
+
+	// 每条对话只接上实际继承的前缀。版本组的 base 可能隔着多次编辑，不能用它代替分叉来源。
+	const start = branch(0, root, false);
+	const tails = new Map<ConversationKey, Branch>();
+	const parents = new Map<Branch, Branch>();
+	for (const row of rows) {
+		const { key, edge } = row;
+		let node = (edge && tails.get(edge.parent)) ?? start;
+		while (edge && node !== start && node.position > edge.anchor) node = parents.get(node)!;
+		// 一个对话可以有多个分叉点。由后向前编辑时，记录顺序仍以消息在对话中的位置为准。
+		for (const next of own.get(key)?.sort((a, b) => a.position - b.position) ?? []) {
+			parents.set(next, node);
+			node.children.push(next);
+			node = next;
+		}
+		if (!removed.has(key)) node.row = row;
+		tails.set(key, node);
+	}
+
+	// 从最近访问的末端向前标记。第一次经过某个版本的对话，就是切回它时要打开的完整路径。
+	for (const key of [...(current ? [current] : []), ...recent, ...tails.keys()]) {
+		if (removed.has(key)) continue;
+		let node = tails.get(key);
+		while (node && !node.target) {
+			node.active = key === current;
+			node.target = key;
+			node = parents.get(node);
 		}
 	}
-	// 删除一条分支不影响子分支继承的记录。沿实际分叉路径找仍含该记录的入口，不能用版本组的 base 推断。
-	function inherits(key: ConversationKey, version: Version) {
-		if (!version.entry) return false;
-		let edge = origins.get(key);
-		while (edge && edge.anchor >= version.entry) {
-			if (edge.parent === version.key) return true;
-			edge = origins.get(edge.parent);
-		}
-		return false;
-	}
+	for (const node of [start, ...parents.keys()]) node.children = node.children.filter((child) => child.target);
 	const versions = new Map<number, { group: Version[]; index: number }>();
-	for (const all of points.values()) {
+	for (const options of points.values()) {
 		const group: Version[] = [];
-		for (const version of all) {
-			if (!removed.has(version.key)) group.push(version);
-			else {
-				const inherited = rows.find((r) => inherits(r.key, version));
-				if (inherited) group.push({ entry: version.entry, key: inherited.key });
-			}
+		for (const { entry, answer, target } of options) {
+			if (target && (entry || !answer)) group.push({ entry, key: target });
 		}
 		if (group.length > 1)
 			group.forEach(({ entry }, index) => {
 				if (entry) versions.set(entry, { group, index });
 			});
 	}
-	const byKey = new Map([...rows, ...deleted].map((r) => [r.key, r]));
-	return { rows, versions, root, removed, deleted: hidden.map((key) => byKey.get(key)!).reverse() };
+	const byKey = new Map(rows.map((r) => [r.key, r]));
+	return {
+		rows: rows.filter((r) => !removed.has(r.key)),
+		versions,
+		root,
+		start,
+		tips: new Map(tips.map((tip) => [tip.key, tip])),
+		deleted: hidden.map((key) => byKey.get(key)!).reverse(),
+	};
 }

@@ -11,7 +11,8 @@ import {
 	useAction,
 } from "@earendil-works/pi-roam/v1/web";
 import { memo, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Branches } from "./contract.ts";
+import { columnOf, type Spot, spotOf } from "./anchor.ts";
+import type { Branches, Unfinished } from "./contract.ts";
 import type { treeOf } from "./tree.ts";
 import styles from "./web.module.css";
 
@@ -20,7 +21,7 @@ type Row = { entry: number; kind: "own" | "other" | "answer"; root: HTMLElement 
 function useRows(dock: Element | null) {
 	const [rows, setRows] = useState<Row[]>([]);
 	useLayoutEffect(() => {
-		const column = dock?.parentElement?.parentElement?.parentElement;
+		const column = columnOf(dock);
 		if (!column) return;
 		const sync = () => {
 			const scroller = column.querySelector("[data-transcript-scroller]");
@@ -79,8 +80,10 @@ type Props = {
 	tree: ReturnType<typeof treeOf>;
 	busy: boolean;
 	open: (entry: number, kind: "edit" | "recall" | "actions") => void;
-	visit: (key: ConversationKey) => void;
+	visit: (key: ConversationKey, spot?: Spot) => void;
 	regenerate: (entry: number) => void;
+	failed: Unfinished | undefined;
+	retry: (failed: Unfinished) => void;
 	remove: (entry: number) => void;
 	editing?: { entry: number; editor: ReactNode } | undefined;
 };
@@ -171,7 +174,19 @@ function Inline({ target, children }: { target: Element; children: ReactNode }) 
 	return createPortal(children, container);
 }
 
-export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, regenerate, remove, editing }: Props) {
+export const Rows = memo(function Rows({
+	dock,
+	api,
+	tree,
+	busy,
+	open,
+	visit,
+	regenerate,
+	failed,
+	retry: resume,
+	remove,
+	editing,
+}: Props) {
 	const rows = useRows(dock);
 	const known = useTargets(rows, api);
 	return (
@@ -191,6 +206,22 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 						data-branch-answer={answer ? entry : undefined}
 						data-branch-other={kind === "other" ? "" : undefined}
 					>
+						{own && failed?.entry === entry && (
+							<>
+								{failed.tools && <span data-branch-retry-note="">保留工具结果，可能再次调用工具</span>}
+								<button
+									type="button"
+									className={styles.retry}
+									title="在原处继续这次提问，不新建分支"
+									disabled={busy}
+									data-branch-retry=""
+									onClick={() => resume(failed)}
+								>
+									<RefreshIcon />
+									重试
+								</button>
+							</>
+						)}
 						{retry && (
 							<button
 								type="button"
@@ -204,14 +235,14 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 							</button>
 						)}
 						{version && (
-							<span className={styles.versions} title={answer ? "回答版本" : "消息版本"}>
+							<span className={styles.versions} title={answer ? "回答版本" : "消息版本"} data-branch-versions="">
 								<button
 									type="button"
 									title="上一个版本"
 									aria-label="上一个版本"
 									disabled={busy || !previous}
 									data-branch-prev=""
-									onClick={() => previous && visit(previous.key)}
+									onClick={(e) => previous && visit(previous.key, spotOf(e.currentTarget, previous.entry))}
 								>
 									<ChevronLeftIcon />
 								</button>
@@ -224,7 +255,7 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 									aria-label="下一个版本"
 									disabled={busy || !next}
 									data-branch-next=""
-									onClick={() => next && visit(next.key)}
+									onClick={(e) => next && visit(next.key, spotOf(e.currentTarget, next.entry))}
 								>
 									<ChevronRightIcon />
 								</button>

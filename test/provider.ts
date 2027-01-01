@@ -15,6 +15,11 @@ function provider() {
 	const faux = fauxProvider({ provider: FAUX_PROVIDER });
 	let retry = false;
 	let requests = 0;
+	let stories = 0;
+	let flaky = 0;
+	let paused = 0;
+	let broken = false;
+	let regenerations = 0;
 	return {
 		...faux.provider,
 		streamSimple(model, context, options) {
@@ -26,15 +31,40 @@ function provider() {
 				);
 			const tools = context.messages.filter((m) => m.role === "toolResult");
 			const outcome = () => {
+				switch (words.at(-1)) {
+					case "给海岛故事写一句开场白。":
+						return answer(++stories === 1 ? "天还没亮，渡船先到了。" : "灯塔收到一封没有署名的信。");
+					case "让守塔人回信。":
+						return answer("他写下地址，把信塞进岸边的红邮筒。");
+					case "让守塔人回信。用灯光。":
+						return answer("他把灯熄了三次。海平线上亮起一盏小小的蓝灯。");
+				}
 				if (all.includes("BRANCH_TEST_COMPACT") || all.includes("You are a context summarization assistant"))
 					return answer("TEST_SUMMARY");
 				if (words.at(-1) === "overflow" && ++requests === 2)
 					return answer("", { stopReason: "error", errorMessage: "prompt is too long" });
+				if (words.at(-1) === "unanswered" && ++regenerations === 2)
+					return answer("", { stopReason: "error", errorMessage: "Interrupted" });
 				if (words.at(-1) === "interrupt" && !retry) {
 					retry = true;
 					return answer("", { stopReason: "error", errorMessage: "Interrupted" });
 				}
-				if (words.at(-1) === "wait")
+				if (words.at(-1)?.startsWith("flaky") && ++flaky <= 2)
+					return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+				if (words.at(-1) === "effect") {
+					if (!tools.length)
+						return answer(fauxToolCall("codemode", { code: 'return "checkpoint"' }), { stopReason: "toolUse" });
+					if (!broken) {
+						broken = true;
+						return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+					}
+				}
+				if (words.at(-1) === "slow failure")
+					return async () => {
+						await new Promise((resolve) => setTimeout(resolve, 3000));
+						return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+					};
+				if (words.at(-1) === "wait" || (words.at(-1) === "pause" && ++paused <= (words.length === 1 ? 2 : 1)))
 					return async () => {
 						await new Promise((resolve) => {
 							if (options.signal.aborted) resolve(undefined);
