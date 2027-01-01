@@ -30,6 +30,21 @@
 	justify-content: center;
 	opacity: 0.72;
 }
+.tools:has([data-branch-retry]) {
+	max-inline-size: 100%;
+	flex-wrap: wrap;
+}
+.tools .retry {
+	inline-size: auto;
+	gap: 4px;
+	padding-inline: 6px;
+	color: var(--semantic-color-text-primary);
+	white-space: nowrap;
+	opacity: 1;
+}
+.tools .retry:disabled {
+	opacity: 0.25;
+}
 .tools svg {
 	inline-size: 17px;
 	block-size: 17px;

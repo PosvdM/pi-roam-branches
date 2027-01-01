@@ -56,6 +56,11 @@ const Move = union([
 	obj({ kind: lit("regenerate"), entry, confirmed: bool() }),
 ]);
 export type Move = Static<typeof Move>;
+// task 是最近一次未完成运行的编号，stopped 表示由用户停止。没有可继续的提问时，两个编号都为 0。
+const Unfinished = obj({ entry: int({ min: 0 }), task: int({ min: 0 }), tools: bool(), stopped: bool() });
+export type Unfinished = Static<typeof Unfinished>;
+const Retry = oneOf("started", "branch", "running", "reconnecting", "stale", "busy", "queued", "model");
+export type Retry = Static<typeof Retry>;
 export const Branches = branches.remote("tree", {
 	version: 3,
 	params: { session: SessionId, conversation: ConversationKey },
@@ -70,6 +75,9 @@ export const Branches = branches.remote("tree", {
 		last: method(obj({}), int({ min: 0 })),
 		targets: method(obj({ entries: arr(entry, { max: 64 }) }), arr(entry)),
 		start: method(obj({ ticket: str() }), bool()),
+		unfinished: method(obj({}), Unfinished),
+		// task 为 0 表示打开编辑框时运行还没有结束。此时如果不是最近一次未完成的提问，返回 branch。
+		resume: method(obj({ entry, task: int({ min: 0 }) }), Retry),
 		prepare: method(
 			Move,
 			union([
@@ -83,8 +91,20 @@ export const Branches = branches.remote("tree", {
 	},
 	ticks: {
 		configure: {
-			gives: ["list", "plan", "finish", "restore", "original", "last", "targets", "prepare", "unlock", "fresh"],
+			gives: [
+				"list",
+				"plan",
+				"finish",
+				"restore",
+				"original",
+				"last",
+				"targets",
+				"unfinished",
+				"prepare",
+				"unlock",
+				"fresh",
+			],
 		},
-		send: { gives: ["start"] },
+		send: { gives: ["start", "resume"] },
 	},
 });

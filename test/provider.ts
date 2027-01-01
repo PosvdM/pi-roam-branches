@@ -16,6 +16,9 @@ function provider() {
 	let retry = false;
 	let requests = 0;
 	let stories = 0;
+	let flaky = 0;
+	let paused = 0;
+	let broken = false;
 	return {
 		...faux.provider,
 		streamSimple(model, context, options) {
@@ -43,7 +46,22 @@ function provider() {
 					retry = true;
 					return answer("", { stopReason: "error", errorMessage: "Interrupted" });
 				}
-				if (words.at(-1) === "wait")
+				if (words.at(-1)?.startsWith("flaky") && ++flaky <= 2)
+					return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+				if (words.at(-1) === "effect") {
+					if (!tools.length)
+						return answer(fauxToolCall("codemode", { code: 'return "checkpoint"' }), { stopReason: "toolUse" });
+					if (!broken) {
+						broken = true;
+						return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+					}
+				}
+				if (words.at(-1) === "slow failure")
+					return async () => {
+						await new Promise((resolve) => setTimeout(resolve, 3000));
+						return answer("", { stopReason: "error", errorMessage: "fetch failed" });
+					};
+				if (words.at(-1) === "wait" || (words.at(-1) === "pause" && ++paused <= 2))
 					return async () => {
 						await new Promise((resolve) => {
 							if (options.signal.aborted) resolve(undefined);

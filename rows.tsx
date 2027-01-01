@@ -11,7 +11,7 @@ import {
 	useAction,
 } from "@earendil-works/pi-roam/v1/web";
 import { memo, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Branches } from "./contract.ts";
+import type { Branches, Unfinished } from "./contract.ts";
 import type { treeOf } from "./tree.ts";
 import styles from "./web.module.css";
 
@@ -81,6 +81,8 @@ type Props = {
 	open: (entry: number, kind: "edit" | "recall" | "actions") => void;
 	visit: (key: ConversationKey) => void;
 	regenerate: (entry: number) => void;
+	failed: Unfinished | undefined;
+	retry: (failed: Unfinished) => void;
 	remove: (entry: number) => void;
 	editing?: { entry: number; editor: ReactNode } | undefined;
 };
@@ -171,7 +173,19 @@ function Inline({ target, children }: { target: Element; children: ReactNode }) 
 	return createPortal(children, container);
 }
 
-export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, regenerate, remove, editing }: Props) {
+export const Rows = memo(function Rows({
+	dock,
+	api,
+	tree,
+	busy,
+	open,
+	visit,
+	regenerate,
+	failed,
+	retry: resume,
+	remove,
+	editing,
+}: Props) {
 	const rows = useRows(dock);
 	const known = useTargets(rows, api);
 	return (
@@ -191,6 +205,22 @@ export const Rows = memo(function Rows({ dock, api, tree, busy, open, visit, reg
 						data-branch-answer={answer ? entry : undefined}
 						data-branch-other={kind === "other" ? "" : undefined}
 					>
+						{own && failed?.entry === entry && (
+							<>
+								{failed.tools && <span data-branch-retry-note="">保留工具结果，可能再次调用工具</span>}
+								<button
+									type="button"
+									className={styles.retry}
+									title="在原处继续这次提问，不新建分支"
+									disabled={busy}
+									data-branch-retry=""
+									onClick={() => resume(failed)}
+								>
+									<RefreshIcon />
+									重试
+								</button>
+							</>
+						)}
 						{retry && (
 							<button
 								type="button"

@@ -43,7 +43,7 @@ import {
 	useState,
 	useSyncExternalStore,
 } from "react";
-import { Branches, type Catalog, type Message, type Move, type Plan } from "./contract.ts";
+import { Branches, type Catalog, type Message, type Move, type Plan, type Retry, type Unfinished } from "./contract.ts";
 import { Library, Removal } from "./library.tsx";
 import { branches } from "./plugin.ts";
 import { Rows } from "./rows.tsx";
@@ -63,6 +63,7 @@ type Controls = {
 	send: NonNullable<Feed["send"]>;
 	stop: NonNullable<Feed["stop"]>;
 	running: boolean;
+	failure: number;
 	latest: number;
 	insert: ComposerButtonProps["insert"];
 	focus: ComposerButtonProps["focus"];
@@ -153,6 +154,7 @@ function Main(props: Pick<Controls, "session" | "conversation" | "insert" | "foc
 			{...{ configure, api, generate, send, stop }}
 			answer={view.entries.findLast((e) => e.kind === "pi.assistant")?.id ?? 0}
 			running={!!live?.run}
+			failure={live?.run ? 0 : (live?.runFailure?.taskId ?? 0)}
 			latest={
 				view.entries.findLast(
 					(e) => ChatEntry.is(e) || (e.kind === INPUT_ENTRY && inputAuthor(e)?.kind === "person"),
@@ -167,6 +169,27 @@ function segments(parts: readonly SendPart[]): ComposerSegment[] {
 		typeof part === "string" ? part : { ...part, id: uuidv7(), subject: part.subject as JsonValue },
 	);
 }
+
+// 相邻的文字可能被编辑器合并或拆开，提及和附件按身份比较。
+function signature(parts: readonly (SendPart | ComposerSegment)[], loose = false) {
+	const all: unknown[] = [];
+	for (const part of parts) {
+		if (typeof part !== "string") all.push([part.type, part.label, part.subject]);
+		else if (typeof all.at(-1) === "string") all.push(`${all.pop()}${part}`);
+		else all.push(part);
+	}
+	return JSON.stringify(
+		loose ? all.map((part) => (typeof part === "string" ? part.replace(/\s+/g, "") : part)).filter(Boolean) : all,
+	);
+}
+const RETRY_ISSUES: Record<Exclude<Retry, "started" | "branch">, string> = {
+	running: "对话正在运行，请先停止。",
+	reconnecting: "正在自动重连，无需重新发送。",
+	stale: "对话已有变化，请查看最新回复。",
+	busy: "另一台设备正在切换分支，请稍后重试。",
+	queued: "还有消息在排队，请先处理排队的消息。",
+	model: "模型选择尚未生效，请确认模型后重试。",
+};
 
 // setMain 会卸载整个会话视图。只在发起操作的页面交接一次，刷新或从另一台设备打开不会触发重发。
 type Delivery = { message: Message; resend: boolean };
@@ -257,7 +280,8 @@ function useIncoming(
 	]);
 }
 
-type Editing = { entry: number; message: Message };
+// task 记录打开编辑框时已失败或停止的运行，过期后不能改为新建分支。
+type Editing = { entry: number; message: Message; task: number };
 type Page =
 	| { kind: "tree" }
 	| { kind: "remove"; plan: Plan }
@@ -266,7 +290,7 @@ type Page =
 	| ({ kind: "actions" | "recall" } & Editing);
 const SHEET = "branches";
 const Panel = memo(function Panel(props: Controls) {
-	const { session, conversation, api, configure, stop, running, latest, person } = props;
+	const { session, conversation, api, generate, configure, stop, running, failure, latest, person } = props;
 	const box = inbox(useHost());
 	const [issue, setIssue] = useState<string>();
 	const [restored, setRecipient] = useState<{ to: Message["to"]; latest: number }>();
@@ -291,8 +315,22 @@ const Panel = memo(function Panel(props: Controls) {
 	const change = useAction(api);
 	const activate = useAction(configure);
 	const halt = useAction(stop);
+	const resume = useAction(generate);
 	const { overlap } = useAction(api);
-	const busy = change.pending || read.pending;
+	const busy = change.pending || read.pending || resume.pending;
+	const [known, setFailed] = useState<Unfinished>();
+	const failed = failure && known?.task === failure && !known.stopped ? known : undefined;
+	// biome-ignore lint/correctness/useExhaustiveDependencies: 重试未启动时重新核对失败的提问。
+	useEffect(() => {
+		if (!failure) return;
+		let ignore = false;
+		void overlap((ctx) => api.unfinished({}, ctx)).then((result) => {
+			if (!ignore && result.kind === "done") setFailed(result.value);
+		});
+		return () => {
+			ignore = true;
+		};
+	}, [api, overlap, failure, revision]);
 	const waiting = catalog.edges.find((e) => e.child === conversation && !e.replacement);
 	const refresh = !!waiting && (waiting.answer ? !running && props.answer > waiting.anchor : latest > waiting.anchor);
 	const expanded = sheet.isOpen(SHEET) && page.kind === "tree";
@@ -335,7 +373,8 @@ const Panel = memo(function Panel(props: Controls) {
 		const data = await read.run(async (ctx) => {
 			const id = entry || (await api.last({}, ctx));
 			if (!id) return;
-			return { entry: id, message: await api.original({ entry: id }, ctx) };
+			const [message, last] = await Promise.all([api.original({ entry: id }, ctx), api.unfinished({}, ctx)]);
+			return { entry: id, message, task: last.entry === id ? last.task : 0 };
 		});
 		if (data.kind === "failed") setIssue(data.error);
 		if (data.kind !== "done" || !data.value) return;
@@ -452,6 +491,38 @@ const Panel = memo(function Panel(props: Controls) {
 		refreshList();
 		if (transfer?.resend) throw new Error(why);
 	};
+	// 返回 false 表示这条消息不是最近一次未完成的提问，可以按编辑处理。
+	const retry = async (entry: number, task: number) => {
+		setIssue(undefined);
+		const result = await resume.run(async (ctx) => {
+			const state = await generate.resume({ entry, task }, ctx);
+			if (state !== "running" || !running) return state;
+			// 只在用户按下「停止并重发」时停止。操作期间若已答完，不再转入分叉流程。
+			const stopped = await halt.run((c) => stop.abort(c));
+			if (stopped.kind !== "done") throw new Error(stopped.kind === "busy" ? "正在停止" : stopped.error);
+			const after = await generate.resume({ entry, task }, ctx);
+			return after === "branch" ? "stale" : after;
+		});
+		let why = "正在重试";
+		if (result.kind === "done") {
+			if (result.value === "started") return true;
+			if (result.value === "branch") return false;
+			why = RETRY_ISSUES[result.value];
+		} else if (result.kind === "failed") why = `重试未确认，请查看最新回复。${result.error}`;
+		setIssue(why);
+		refreshList();
+		throw new Error(why);
+	};
+	const save = async (edited: Editing, parts: readonly SendPart[], changed: boolean) => {
+		if (!changed && edited.message.to === "agent" && (await retry(edited.entry, edited.task))) {
+			setEditing(undefined);
+			return;
+		}
+		await move(
+			{ kind: "fork", entry: edited.entry },
+			{ resend: true, message: { ...edited.message, parts: [...parts] } },
+		);
+	};
 	const visit = (target: ConversationKey) => {
 		if (running) {
 			setPage({ kind: "visit", target });
@@ -511,6 +582,8 @@ const Panel = memo(function Panel(props: Controls) {
 				{...{ dock, api, tree, open, visit }}
 				busy={blocked}
 				remove={(entry) => void remove(conversation, entry)}
+				failed={failed}
+				retry={({ entry, task }) => void retry(entry, task).catch(() => {})}
 				regenerate={(entry) => void move({ kind: "regenerate", entry, confirmed: false })}
 				editing={
 					editing && {
@@ -520,12 +593,8 @@ const Panel = memo(function Panel(props: Controls) {
 								{...{ session, conversation, busy, running }}
 								close={cancelEdit}
 								message={editing.message}
-								save={(parts) =>
-									move(
-										{ kind: "fork", entry: editing.entry },
-										{ resend: true, message: { ...editing.message, parts: [...parts] } },
-									)
-								}
+								unfinished={editing.task > 0}
+								save={(parts, changed) => save(editing, parts, changed)}
 							/>
 						),
 					}
@@ -706,9 +775,19 @@ function Confirm({
 		</div>
 	);
 }
-function Buttons({ busy, close, running }: Pick<SheetProps, "busy" | "close" | "running">) {
+type FieldActions = ReturnType<typeof Field.useActions>;
+function Buttons({
+	busy,
+	close,
+	running,
+	field,
+}: Pick<SheetProps, "busy" | "close" | "running"> & { field: { current: FieldActions | null } }) {
 	const actions = Field.useActions();
 	const { empty } = Field.useStatus();
+	// 子组件先于 Composer 的 ref 就绪，填入原文时即可读取编辑器里的实际内容。
+	useLayoutEffect(() => {
+		field.current = actions;
+	}, [actions, field]);
 	useLayoutEffect(() => {
 		const frame = requestAnimationFrame(() => actions.focus({ at: "end" }));
 		return () => cancelAnimationFrame(frame);
@@ -731,12 +810,14 @@ function Editor({
 	busy,
 	close,
 	message,
+	unfinished,
 	save,
 }: Pick<Controls, "session" | "conversation" | "running"> & {
 	busy: boolean;
 	close: () => void;
 	message: Message;
-	save: (parts: readonly SendPart[]) => Promise<void>;
+	unfinished: boolean;
+	save: (parts: readonly SendPart[], changed: boolean) => Promise<void>;
 }) {
 	const editor = useRef<HTMLFieldSetElement>(null);
 	useLayoutEffect(() => {
@@ -760,13 +841,21 @@ function Editor({
 			});
 		};
 	}, []);
+	const field = useRef<FieldActions | null>(null);
+	const unchanged = useRef(new Set([signature(message.parts)]));
 	const fill = useCallback(
 		(handle: ComposerHandle | null) => {
 			// 附件功能就绪时会换一个句柄，不能把原文再插一遍。
 			if (!handle || initial.current) return;
 			initial.current = handle;
 			if (message.parts.length === 1 && typeof message.parts[0] === "string") handle.fill(message.parts[0]);
-			else handle.insert(segments(message.parts));
+			else {
+				handle.insert(segments(message.parts));
+				// Roam 插入提及时会在两侧补空格，不能算作用户的修改。除空格外有任何缺失，都不能当作原文。
+				const value = field.current?.getValue() as ComposerSegment[] | undefined;
+				if (value && signature(value, true) === signature(message.parts, true))
+					unchanged.current.add(signature(value));
+			}
 		},
 		[message],
 	);
@@ -797,11 +886,14 @@ function Editor({
 				ref={fill}
 				slots={["suggestions", "attach"]}
 				send={async (parts) => {
-					if (mounted.current && !busy) await save(parts);
+					if (mounted.current && !busy) await save(parts, !unchanged.current.has(signature(parts)));
 				}}
-				footer={<Buttons {...{ busy, close, running }} />}
+				footer={<Buttons {...{ busy, close, running, field }} />}
 			/>
-			<p>发送后保留原分支，不会撤销已执行的操作。</p>
+			<p>
+				{unfinished ? "内容未改时在原处继续。修改后会新建分支，" : "发送后"}
+				保留原分支，不会撤销已执行的操作。
+			</p>
 			<ChatHint message={message} />
 		</fieldset>
 	);

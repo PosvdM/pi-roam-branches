@@ -48,11 +48,11 @@ after(async () => {
 });
 
 const final = '[data-transcript-answer="final"]';
-async function session(t, plugins = [plugin]) {
+async function session(t, plugins = [plugin], models = provider) {
 	const page = await openPage(
 		{
 			plugins: [...plugins, ...companions],
-			shipped: [provider],
+			shipped: [models],
 			leaveOut: process.platform === "win32" ? ["ssh"] : [],
 			as: owner,
 			viewport: DESKTOP,
@@ -367,6 +367,8 @@ test("与聊天宽度、一键继续、定时发送共存", { skip: !process.env
 	await b.size({ ...DESKTOP, width: 2800 });
 	await wait(`!!document.querySelector('[data-wakeup-clock]')`);
 	await send("interrupt");
+	await wait(`!!document.querySelector('[data-branch-retry]:enabled')`);
+	await snap("retry-companions");
 	await click("[data-continue-run]");
 	await answer("see interrupt;");
 	await edit(0, "interrupt", "ed", "see interrupted;");
@@ -1204,6 +1206,288 @@ test("回答版本的箭头回到之前的提问分支；移走该分支后只�
 	await b.escape();
 	await click(next);
 	await answer("红邮筒");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+const failed = `!document.querySelector('[data-composer-stop]')&&!!document.querySelector('[data-branch-retry]:enabled')`;
+async function api(server, as, target, work) {
+	const client = await server.client(as, context);
+	return client.root(async (ctx) => {
+		const hold = await ctx.get(Branches, target);
+		return work({ ...withTicks(hold, "configure"), ...withTicks(hold, "send") }, ctx);
+	}, context);
+}
+
+test("失败的提问原样重发或点重试都在原处继续，已有完整回答时仍建分支", async (t) => {
+	const { b, server, as, target, action, click, answer, wait, snap } = await session(t);
+	const parts = [
+		"flaky ",
+		{ kind: "mention", type: "pi.mentions.party", subject: { kind: "person", person: as.person }, label: "Tester" },
+	];
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		await sender.submit({ parts, whenBusy: "steer", requestId: "flaky" }, ctx);
+	}, context);
+	await wait(failed);
+	const edges = () => api(server, as, target, async (remote, ctx) => (await remote.list({}, ctx)).edges);
+	const task = () =>
+		client.root(async (ctx) => {
+			const feed = withTicks(await ctx.get(AgentConversation, target), "read");
+			return (await until(feed.view, (v) => v && !v.docs["pi.live"]?.run, ctx)).docs["pi.live"].runFailure?.taskId;
+		}, context);
+	const before = await task();
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await click("[data-branch-save]");
+	await b.wait(`!document.querySelector('[data-branch-page]')`);
+	assert.deepEqual(await edges(), []);
+	await wait(failed);
+	assert.notEqual(await task(), before);
+	await snap("retry");
+	await click("[data-branch-retry]");
+	await answer("see flaky @Tester; tools=0");
+	await wait(`!document.querySelector('[data-branch-retry]')`);
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-transcript-user]').length`), 1);
+	assert.deepEqual(await edges(), []);
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await click("[data-branch-save]");
+	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('2 / 2')`);
+	assert.equal((await edges()).length, 1);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("工具执行后请求失败，重试沿用已有结果并提示，不重新执行工具", async (t) => {
+	const { b, server, as, target, send, click, answer, wait, snap } = await session(t);
+	await b.size(PHONE);
+	await send("effect");
+	await wait(failed);
+	await wait(`document.querySelector('[data-branch-retry-note]')?.textContent.includes('工具')`);
+	await snap("retry-tools");
+	await click("[data-branch-retry]");
+	await answer("see effect; tools=1; saved=true");
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const read = withTicks(await ctx.get(AgentConversation, target), "read");
+		const { items } = await read.entries({ limit: 50 }, ctx);
+		const messages = items.flatMap((e) => e.model ?? []);
+		assert.equal(messages.filter((m) => m.role === "user").length, 1);
+		assert.equal(messages.filter((m) => m.role === "toolResult").length, 1);
+		const remote = withTicks(await ctx.get(Branches, target), "configure");
+		assert.deepEqual((await remote.list({}, ctx)).edges, []);
+	}, context);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("失败后改过正文仍建分支，新分支失败时也能原地重试", async (t) => {
+	const { b, server, as, target, send, click, edit, action, answer, wait } = await session(t);
+	await send("slow failure");
+	await wait(failed);
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await b.evaluate(
+		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
+	);
+	await b.call("Input.insertText", { text: "interrupt" });
+	await click("[data-branch-save]");
+	await wait(`document.querySelector('[data-transcript-user]')?.textContent.includes('interrupt')&&${failed}`);
+	await click("[data-branch-retry]");
+	await answer("see interrupt;");
+	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('2 / 2')`);
+	await api(server, as, target, async (remote, ctx) => assert.equal((await remote.list({}, ctx)).edges.length, 1));
+	await edit(0, "interrupt", "ed", "see interrupted;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("多端同时重试只启动一次，过期的编辑框不建分支，其他成员、占位和排队都会拦下重试", async (t) => {
+	const { b, server, workspace, as, target, send, click, action, answer, wait } = await session(t);
+	await send("flaky");
+	await wait(failed);
+	const { tools, stopped, ...at } = await api(server, as, target, (remote, ctx) => remote.unfinished({}, ctx));
+	assert.ok(at.entry && at.task && !tools && !stopped);
+	const editor = await person(server, { name: "Editor", in: [workspace], role: "editor" }, context);
+	await api(server, editor, target, async (remote, ctx) => {
+		assert.equal((await remote.unfinished({}, ctx)).entry, 0);
+		assert.equal(await remote.resume(at, ctx), "stale");
+	});
+	await api(server, as, target, async (remote, ctx) => {
+		const { ticket } = await remote.prepare({ kind: "fork", entry: at.entry }, ctx);
+		assert.equal(await remote.resume(at, ctx), "busy");
+		await remote.unlock({ ticket }, ctx);
+		assert.equal(await remote.resume({ ...at, task: at.task + 1000 }, ctx), "stale");
+	});
+	const count = () => api(server, as, target, async (remote, ctx) => (await remote.list({}, ctx)).edges.length);
+	assert.equal(await count(), 1);
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	const both = await Promise.all([1, 2].map(() => api(server, as, target, (remote, ctx) => remote.resume(at, ctx))));
+	assert.deepEqual(both.sort(), ["stale", "started"]);
+	await b.wait(`document.querySelectorAll('[data-notice="negative"]').length>1`);
+	await click("[data-branch-save]");
+	await b.wait(`document.body.innerText.includes('对话已有变化')`);
+	assert.equal(await count(), 1);
+	await click("[data-branch-cancel]");
+	await wait(failed);
+	await click("[data-branch-retry]");
+	await answer("see flaky;");
+
+	await send("slow failure");
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		await sender.submit({ parts: ["later"], whenBusy: "followUp", requestId: "later" }, ctx);
+	}, context);
+	await wait(failed);
+	await api(server, as, target, async (remote, ctx) => {
+		const { entry, task } = await remote.unfinished({}, ctx);
+		assert.equal(await remote.resume({ entry, task }, ctx), "queued");
+	});
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("停止后不显示失败重试，原样重发在原处继续，运行中原样重发先停止再继续", async (t) => {
+	const { b, server, as, target, send, click, action, answer, wait } = await session(t);
+	const state = () => api(server, as, target, (remote, ctx) => remote.unfinished({}, ctx));
+	const edges = () => api(server, as, target, async (remote, ctx) => (await remote.list({}, ctx)).edges);
+	const resend = async () => {
+		await action(0, "edit");
+		await b.settled("[data-branch-save]");
+		await click("[data-branch-save]");
+		await wait(`!document.querySelector('[data-branch-page]')`);
+	};
+	await send("pause");
+	await wait(`!!document.querySelector('[data-composer-stop]')&&!!document.querySelector('[data-branch-edit]')`);
+	assert.equal((await state()).entry, 0);
+	assert.equal(await b.evaluate(`!!document.querySelector('[data-branch-retry]')`), false);
+	await resend();
+	await wait(`!!document.querySelector('[data-composer-stop]')`);
+	await click("[data-composer-stop]");
+	await wait(`!document.querySelector('[data-composer-stop]')`);
+	const last = await state();
+	assert.ok(last.entry && last.stopped);
+	assert.equal(await b.evaluate(`!!document.querySelector('[data-branch-retry]')`), false);
+	await resend();
+	await answer("see pause;");
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-transcript-user]').length`), 1);
+	assert.deepEqual(await edges(), []);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("自动重连时原样重发不停止也不建分支，停止后可在原处继续", async (t) => {
+	const reconnect = join(dir, "reconnect-provider");
+	await cp(provider, reconnect, { recursive: true });
+	const file = join(reconnect, "worker.ts");
+	const source = await readFile(file, "utf8");
+	assert.match(source, /retry: \{ enabled: false \}/);
+	await writeFile(
+		file,
+		source.replace("retry: { enabled: false }", "retry: { enabled: true, maxRetries: 3, baseDelayMs: 60000 }"),
+	);
+	const { b, server, as, target, send, click, action, answer, wait } = await session(t, [plugin], reconnect);
+	await send("effect");
+	const client = await server.client(as, context);
+	const live = () =>
+		client.root(async (ctx) => {
+			const feed = withTicks(await ctx.get(AgentConversation, target), "read");
+			const view = await until(feed.view, (v) => !!v?.docs["pi.live"]?.generation?.retry, ctx);
+			return view.docs["pi.live"].run.taskId;
+		}, context);
+	const task = await live();
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await click("[data-branch-save]");
+	await b.wait(`document.body.innerText.includes('正在自动重连')`);
+	assert.equal(await live(), task);
+	await click("[data-branch-cancel]");
+	assert.equal(await b.evaluate(`!!document.querySelector('[data-branch-retry]')`), false);
+	await click("[data-composer-stop]");
+	await wait(`!document.querySelector('[data-composer-stop]')`);
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await click("[data-branch-save]");
+	await answer("see effect; tools=1; saved=true");
+	await api(server, as, target, async (remote, ctx) => assert.deepEqual((await remote.list({}, ctx)).edges, []));
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("失败后把提及改成同样的文字也算修改，会新建分支", async (t) => {
+	const { b, server, as, target, click, action, wait } = await session(t);
+	const mention = {
+		kind: "mention",
+		type: "pi.mentions.party",
+		subject: { kind: "person", person: as.person },
+		label: "Tester",
+	};
+	const client = await server.client(as, context);
+	await client.root(async (ctx) => {
+		const sender = withTicks(await ctx.get(AgentConversation, target), "send");
+		await sender.submit({ parts: ["flaky ", mention, " end"], whenBusy: "steer", requestId: "plain" }, ctx);
+	}, context);
+	await wait(failed);
+	await action(0, "edit");
+	await b.settled("[data-branch-save]");
+	await b.evaluate(
+		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
+	);
+	await b.call("Input.insertText", { text: "flaky @Tester end" });
+	await click("[data-branch-save]");
+	await wait(`document.querySelector('[data-branch-actions]')?.textContent.includes('2 / 2')`);
+	await api(server, as, target, async (remote, ctx) => assert.equal((await remote.list({}, ctx)).edges.length, 1));
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("上传附件后原样重发保留原提问，删除附件才新建分支", async (t) => {
+	const { b, server, as, target, click, action, wait } = await session(t);
+	const field = "[data-main-foot] [data-message]";
+	await b.type(field, "flaky file ");
+	assert.equal(
+		await b.evaluate(`(() => {
+		const files = new DataTransfer();
+		files.items.add(new File(["island"], "note.txt", { type: "text/plain" }));
+		const field = document.querySelector('${field}');
+		return !field.dispatchEvent(new DragEvent("drop", { dataTransfer: files, bubbles: true, cancelable: true }));
+	})()`),
+		true,
+	);
+	await wait(`document.querySelector('${field}')?.textContent.includes('note.txt')`);
+	await click("[data-main-foot] [data-composer-send]");
+	await wait(failed);
+	const catalog = () => api(server, as, target, (remote, ctx) => remote.list({}, ctx));
+	const current = () => api(server, as, target, (remote, ctx) => remote.unfinished({}, ctx));
+	const first = await current();
+	const open = async () => {
+		await action(0, "edit");
+		await wait(
+			`document.querySelector('[data-branch-page="edit"] [data-message]')?.textContent.includes('note.txt')`,
+		);
+		await b.settled("[data-branch-save]");
+	};
+	await open();
+	await click("[data-branch-save]");
+	await b.wait(`!document.querySelector('[data-branch-page]')`);
+	await wait(failed);
+	const second = await current();
+	assert.equal(first.entry, second.entry);
+	assert.notEqual(first.task, second.task);
+	assert.deepEqual((await catalog()).edges, []);
+	await open();
+	await b.evaluate(
+		`{const el=document.querySelector('[data-branch-page="edit"] [data-message]');el.focus();window.getSelection().selectAllChildren(el);}`,
+	);
+	await b.call("Input.insertText", { text: "flaky file " });
+	await click("[data-branch-save]");
+	await wait(`!!document.querySelector('[data-branch-prev]:enabled')`);
+	assert.equal((await catalog()).edges.length, 1);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
