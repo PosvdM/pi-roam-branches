@@ -6,6 +6,7 @@ import {
 	method,
 	obj,
 	oneOf,
+	opt,
 	Session,
 	SessionId,
 	type Static,
@@ -32,7 +33,18 @@ const Edge = obj({
 	after: str(),
 });
 export type Edge = Static<typeof Edge>;
-const Catalog = obj({ edges: arr(Edge), hidden: arr(ConversationKey), root: str() });
+const Tip = obj({
+	key: ConversationKey,
+	state: oneOf("idle", "running", "failed", "stopped"),
+	text: str(),
+});
+const Catalog = obj({
+	edges: arr(Edge),
+	hidden: arr(ConversationKey),
+	root: str(),
+	recent: arr(ConversationKey),
+	tips: arr(Tip),
+});
 export type Catalog = Static<typeof Catalog>;
 const cut = { target: ConversationKey, entry: int({ min: 0, max: Number.MAX_SAFE_INTEGER }) };
 const Plan = obj({ ...cut, answer: bool(), tail: int({ min: 0 }), stamp: str(), permanent: bool(), preview: str() });
@@ -45,12 +57,12 @@ const Move = union([
 ]);
 export type Move = Static<typeof Move>;
 export const Branches = branches.remote("tree", {
-	version: 2,
+	version: 3,
 	params: { session: SessionId, conversation: ConversationKey },
 	hostAddress: ({ session }) => Session({ session }),
 	admission: obj({}),
 	methods: {
-		list: method(obj({}), Catalog),
+		list: method(obj({ details: opt(bool()) }), Catalog),
 		plan: method(obj(cut), Plan),
 		finish: method(obj({ ticket: str() }), bool()),
 		restore: method(obj({ target: ConversationKey }), bool()),

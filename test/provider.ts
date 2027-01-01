@@ -15,6 +15,7 @@ function provider() {
 	const faux = fauxProvider({ provider: FAUX_PROVIDER });
 	let retry = false;
 	let requests = 0;
+	let stories = 0;
 	return {
 		...faux.provider,
 		streamSimple(model, context, options) {
@@ -26,6 +27,14 @@ function provider() {
 				);
 			const tools = context.messages.filter((m) => m.role === "toolResult");
 			const outcome = () => {
+				switch (words.at(-1)) {
+					case "给海岛故事写一句开场白。":
+						return answer(++stories === 1 ? "天还没亮，渡船先到了。" : "灯塔收到一封没有署名的信。");
+					case "让守塔人回信。":
+						return answer("他写下地址，把信塞进岸边的红邮筒。");
+					case "让守塔人回信。用灯光。":
+						return answer("他把灯熄了三次。海平线上亮起一盏小小的蓝灯。");
+				}
 				if (all.includes("BRANCH_TEST_COMPACT") || all.includes("You are a context summarization assistant"))
 					return answer("TEST_SUMMARY");
 				if (words.at(-1) === "overflow" && ++requests === 2)

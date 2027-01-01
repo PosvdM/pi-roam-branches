@@ -400,7 +400,7 @@ test("编辑从祖先继承的中间消息，撤回后保留旧分支和独立�
 	await click("[data-branch-tree]");
 	await wait(`document.querySelectorAll('[data-branch-target]').length===4`);
 	await b.evaluate(
-		`Array.from(document.querySelectorAll('[data-branch-target]')).find(el=>el.textContent.endsWith('middleB')).click()`,
+		`Array.from(document.querySelectorAll('[data-branch-target]')).find(el=>el.querySelector('[data-branch-excerpt]')?.textContent==='middleB').click()`,
 	);
 	await answer("see root|middleB;");
 	await wait(`${text}==='private draft'`);
@@ -1130,6 +1130,80 @@ test("删除交接期间旧分支收到新消息，取消删除后可以立即�
 	await click("[data-branch-tree]");
 	await click('[data-branch-target="1"]');
 	await answer("see initial|note;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("切回提问时恢复上次读到的后续，列表可直达旧路径，刷新后仍记得选择", async (t) => {
+	const { b, server, send, edit, action, click, wait, answer, snap } = await session(t);
+	await send("topic", "see topic;");
+	await send("chapter", "see topic|chapter;");
+	await send("page", "see topic|chapter|page;");
+	await edit(0, "topic", "B", "see topicB;");
+	await action(0, "prev");
+	await answer("see topic|chapter|page;");
+	await edit(2, "page", "2", "see topic|chapter|page2;");
+	await edit(1, "chapter", "2", "see topic|chapter2;");
+	await action(1, "prev");
+	await wait(`document.querySelectorAll('${final}').length === 3`);
+	assert.match(
+		await b.evaluate(`Array.from(document.querySelectorAll('${final}')).at(-1).textContent`),
+		/see topic\|chapter\|page2;/,
+	);
+	await action(0, "next");
+	await answer("see topicB;");
+	await b.reload();
+	await action(0, "prev");
+	await wait(`document.querySelectorAll('${final}').length === 3`);
+	assert.match(
+		await b.evaluate(`Array.from(document.querySelectorAll('${final}')).at(-1).textContent`),
+		/see topic\|chapter\|page2;/,
+	);
+	await click("[data-branch-tree]");
+	await wait(`document.querySelectorAll('[data-branch-target]').length===4`);
+	await b.settled("[data-branch-target]");
+	await snap("path");
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-branch-joint]').length`), 2);
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-branch-path="current"]').length`), 3);
+	await click('[data-branch-target="1"]');
+	await answer("see topic|chapter|page;");
+	await action(0, "next");
+	await answer("see topicB;");
+	await action(0, "prev");
+	await answer("see topic|chapter|page;");
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("回答版本的箭头回到之前的提问分支；移走该分支后只进入可见路径", async (t) => {
+	const { b, server, send, edit, action, click, wait, answer, snap } = await session(t);
+	await send("给海岛故事写一句开场白。", "渡船先到了");
+	await action(0, "regenerate");
+	await answer("没有署名的信");
+	await send("让守塔人回信。", "红邮筒");
+	await edit(1, "让守塔人回信。", "用灯光。", "蓝灯");
+	const previous = "[data-branch-answer] [data-branch-prev]:enabled";
+	const next = "[data-branch-answer] [data-branch-next]:enabled";
+	await click(previous);
+	await answer("渡船先到了");
+	await click(next);
+	await answer("蓝灯");
+	await click("[data-branch-tree]");
+	await wait(`document.querySelector('[data-branch-target][aria-current="true"]')?.textContent.includes('蓝灯')`);
+	await b.settled("[data-branch-target]");
+	await snap("lighthouse");
+	const active = await b.evaluate(
+		`document.querySelector('[data-branch-target][aria-current="true"]').dataset.branchTarget`,
+	);
+	await click('[data-branch-target="1"]');
+	await answer("渡船先到了");
+	await click("[data-branch-tree]");
+	await click(`[data-branch-trash="${active}"]`);
+	await click(erase);
+	await wait(`!!document.querySelector('[data-branch-restore="${active}"]')`);
+	await b.escape();
+	await click(next);
+	await answer("红邮筒");
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

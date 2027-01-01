@@ -148,7 +148,36 @@ async function replacement(tx: Tx, link: Link, answer: boolean): Promise<EntryRe
 		}
 	}
 }
-async function list(tx: Tx): Promise<Catalog> {
+// 只保存访问顺序，不需要给旧分支补写记录。离开已确认的主对话时才记录它，不预先选中切换目标。
+const Recent = defineDoc<{ keys: ConversationKey[] }>({
+	kind: branches.id("recent"),
+	version: 1,
+	scope: "session",
+	initial: () => ({ keys: [] }),
+	checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 31,
+});
+async function remember(tx: Tx, key: ConversationKey) {
+	const recent = await tx.doc(Recent);
+	if (recent.keys[0] !== key) recent.keys = [key, ...recent.keys.filter((k) => k !== key)];
+}
+
+// 打开列表时才读末尾摘要。限制读取范围，不把工具参数、中断的半截回答或错误原文当作消息。
+async function tip(tx: Tx, key: ConversationKey): Promise<Catalog["tips"][number]> {
+	const id = conversationId(key);
+	const { run, runFailure } = await tx.doc(LiveDoc, id);
+	const reason = runFailure?.reason;
+	const state = run
+		? "running"
+		: reason === "aborted"
+			? "stopped"
+			: reason && reason !== "reset" && reason !== "nothing_to_answer"
+				? "failed"
+				: "idle";
+	const { items } = await tx.scanEntries({ conversationId: id }, 6);
+	const last = items.find((entry) => words(entry)?.author?.kind === "person" || answered(entry));
+	return { key, state, text: preview(last) };
+}
+async function list(tx: Tx, details = false): Promise<Catalog> {
 	const { links } = await tx.doc(Ledger);
 	const hidden = [...(await tx.doc(Trash)).hidden];
 	const rows: Edge[] = [];
@@ -159,11 +188,11 @@ async function list(tx: Tx): Promise<Catalog> {
 		if (!info) {
 			const initial = await at(tx, base, original);
 			const answer = initial?.kind === "pi.assistant";
-			info = { before: preview(answer ? await at(tx, base, anchor) : initial), answer };
+			info = { before: preview(initial), answer };
 			previews.set(original, info);
 		}
 		const next = await replacement(tx, link, info.answer);
-		const actual = hidden.length ? (await tx.conversation(conversationId(child)))?.parent : undefined;
+		const actual = (await tx.conversation(conversationId(child)))?.parent;
 		rows.push({
 			base,
 			child,
@@ -176,7 +205,12 @@ async function list(tx: Tx): Promise<Catalog> {
 		});
 	}
 	const first = links.length ? (await history(tx, conversationId(ROOT_MAIN), 1, true).next()).value : undefined;
-	return { edges: rows, hidden, root: preview(first || undefined) };
+	const recent = [...(await tx.doc(Recent)).keys];
+	const tips: Catalog["tips"] = [];
+	if (details) {
+		for (const key of available(links, await tx.doc(Trash))) tips.push(await tip(tx, key));
+	}
+	return { edges: rows, hidden, root: preview(first || undefined), recent, tips };
 }
 
 // 回收站只保存分支编号。既有的 links 文档和所有对话记录保持不变。
@@ -295,9 +329,9 @@ export default defineFacet((host) => {
 						return result;
 					}, ctx);
 				},
-				list: async (_args, ctx) => {
+				list: async ({ details }, ctx) => {
 					const { open } = await get(ctx);
-					return open.durable.commit(list, ctx);
+					return open.durable.commit((tx) => list(tx, details), ctx);
 				},
 				plan: async (cut, ctx) => {
 					const { open, person } = await get(ctx);
@@ -439,6 +473,7 @@ export default defineFacet((host) => {
 								const target = await tx.conversation(conversationId(visit));
 								if (!target || target.owner) return "stale" as const;
 								await applyChoice(target.id);
+								await remember(tx, conversation);
 								return visit;
 							}
 							if (!entry) return "stale" as const;
@@ -470,6 +505,7 @@ export default defineFacet((host) => {
 							const child = conversationKey(fork.id);
 							await applyChoice(fork.id);
 							ledger.links.push({ base, child, anchor, original });
+							await remember(tx, conversation);
 							return child;
 						}, ctx);
 						if (result === "removed") return { status: "removed" };

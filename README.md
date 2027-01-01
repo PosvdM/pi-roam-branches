@@ -1,6 +1,6 @@
 # 会话分支
 
-在 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 的主对话里，原地编辑或撤回自己的消息，也可以保留原问题，让 Pi 重新回答。每次都从所选位置新建分支，原对话和后续内容保留在原分支。
+在 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 的主对话里，原地编辑或撤回自己的消息，也可以保留原问题，让 Pi 重新回答。修改消息或重新生成回答时，原对话和后续内容保留在原分支。
 
 ![第二版问题的第三份回答。问题和回答下方各有一组版本箭头](https://raw.githubusercontent.com/PosvdM/pi-roam-branches/main/docs/preview.png)
 
@@ -8,12 +8,14 @@
 - **撤回**：原文回到新分支的输入框，不会自动发送。
 - **重新生成**：点回答下方的圆形箭头。想比较不同模型的回答，先切换模型，等选择生效再点。只支持 Pi 对本人直接提问的完整回答。重答会消耗额度，可能再次调用工具。原回答用过工具时，插件会先请你确认。
 
-问题和回答分别编号。用各自下方的左右箭头切换版本，或从输入框旁的「会话分支」打开完整列表。尚未发言或未生成回答的分支也可以从列表打开。
+问题和回答分别编号。用各自下方的左右箭头切回某个版本时，会回到上次选中的后续对话。想直接打开另一条路径，可以从输入框旁的「会话分支」里选择。尚未发言或未生成回答的分支也能从这里打开。
+
+升级会保留已有分支。即使两次提问文字相同，也不会自动合并。
 
 <details>
-<summary>查看分支列表示例</summary>
+<summary>查看分支树示例</summary>
 
-![列表保留原对话、修改后的问题和重新生成的回答，勾号标出当前分支](https://raw.githubusercontent.com/PosvdM/pi-roam-branches/main/docs/tree.png)
+![故事有两种开场白。第二种又有两种回信方式，蓝点和勾号标出当前路径](https://raw.githubusercontent.com/PosvdM/pi-roam-branches/main/docs/tree.png)
 
 </details>
 

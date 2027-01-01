@@ -1,8 +1,8 @@
 import { Button } from "@earendil-works/elanor-react";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
-import { CheckIcon, DeleteIcon, SubdirectoryArrowRightIcon } from "@earendil-works/pi-roam/v1/web";
+import { CheckIcon, DeleteIcon } from "@earendil-works/pi-roam/v1/web";
 import type { Plan } from "./contract.ts";
-import type { treeOf } from "./tree.ts";
+import type { Branch, treeOf } from "./tree.ts";
 import styles from "./web.module.css";
 
 type Props = {
@@ -13,51 +13,87 @@ type Props = {
 	remove: (key: ConversationKey, entry: number) => void;
 	restore: (key: ConversationKey) => void;
 };
-export function Library({ tree, conversation, busy, visit, remove, restore }: Props) {
+const status = { idle: "", running: "回答中", stopped: "已停止", failed: "回答中断" };
+function Path({ node, depth, controls }: { node: Branch; depth: number; controls: Props }) {
+	const { tree, conversation, busy, visit, remove } = controls;
+	// 隐藏或恢复分支后，单线不占用额外的缩进层级。
+	let item = node;
+	while (!item.row && item.children.length === 1) item = item.children[0]!;
+	const row = item.row;
+	const tip = row && tree.tips.get(row.key);
+	const title = item.text || (item === tree.start ? tip?.text : item.answer ? "未生成回答" : "未发送新消息");
+	const role = item.answer ? "回答" : "消息";
+	const name = row && (row.index ? `分支 ${row.index}` : "原始对话");
+	return (
+		<li data-branch-path={item.active ? "current" : "other"}>
+			{row && (
+				<div className={styles.line}>
+					<button
+						type="button"
+						disabled={busy || row.key === conversation}
+						aria-current={row.key === conversation}
+						data-branch-target={row.key}
+						onClick={() => visit(row.key)}
+					>
+						<span>
+							<small>
+								{name}
+								{item !== tree.start && ` · ${role}`}
+								{tip && status[tip.state] && ` · ${status[tip.state]}`}
+							</small>
+							{title && (
+								<span data-branch-excerpt="" className={styles.excerpt}>
+									{title}
+								</span>
+							)}
+							{tip?.text && tip.text !== title && !!item.entry && (
+								<small className={styles.tail}>{tip.text}</small>
+							)}
+						</span>
+						{row.key === conversation && <CheckIcon />}
+					</button>
+					<button
+						type="button"
+						aria-label={`删除${name}`}
+						title="删除分支"
+						data-branch-trash={row.key}
+						disabled={busy}
+						onClick={() => remove(row.key, 0)}
+					>
+						<DeleteIcon />
+					</button>
+				</div>
+			)}
+			{item.children.length > 0 && (
+				<>
+					<div className={styles.joint} data-branch-joint={item.entry}>
+						<small>
+							{role} · {item.children.length} 个分支
+						</small>
+						<span className={styles.excerpt}>{title}</span>
+					</div>
+					<Paths nodes={item.children} depth={depth + 1} controls={controls} />
+				</>
+			)}
+		</li>
+	);
+}
+function Paths({ nodes, depth, controls }: { nodes: Branch[]; depth: number; controls: Props }) {
+	return (
+		<ul className={styles.paths} data-indent={depth > 0 && depth <= 4} data-compact={depth > 4}>
+			{nodes.map((node) => (
+				<Path key={node.target} node={node} depth={depth} controls={controls} />
+			))}
+		</ul>
+	);
+}
+export function Library(controls: Props) {
+	const { tree, busy, restore } = controls;
 	return (
 		<>
 			<p>切换和删除对所有会话成员生效，不会撤销已执行的操作。</p>
 			<div className={styles.tree}>
-				{tree.rows.map(({ key, depth, index, edge }) => (
-					<div key={key} className={styles.line}>
-						<button
-							type="button"
-							disabled={busy || key === conversation}
-							aria-current={key === conversation}
-							data-branch-target={key}
-							onClick={() => visit(key)}
-							style={{ paddingInlineStart: `${Math.min(depth, 6) + 0.6}rem` }}
-						>
-							{depth > 0 && <SubdirectoryArrowRightIcon />}
-							<span>
-								{edge ? (
-									<>
-										<small>
-											分支 {index} ·{" "}
-											{edge.answer ? "重新回答" : tree.removed.has(edge.base) ? "编辑消息" : "从"}
-											{(edge.answer || !tree.removed.has(edge.base)) &&
-												`「${edge.before}」${edge.answer ? "" : "分出"}`}
-										</small>
-										{edge.after || (edge.answer ? "未生成回答" : "未发送新消息")}
-									</>
-								) : (
-									"原始对话"
-								)}
-							</span>
-							{key === conversation && <CheckIcon />}
-						</button>
-						<button
-							type="button"
-							aria-label={`删除${index ? `分支 ${index}` : "原始对话"}`}
-							title="删除分支"
-							data-branch-trash={key}
-							disabled={busy}
-							onClick={() => remove(key, 0)}
-						>
-							<DeleteIcon />
-						</button>
-					</div>
-				))}
+				<Paths nodes={tree.start.row ? [tree.start] : tree.start.children} depth={0} controls={controls} />
 			</div>
 			{tree.rows.length === 1 && !tree.deleted.length && (
 				<p>编辑、撤回消息或重新生成回答后，可以在这里切回原来的对话。</p>

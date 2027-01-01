@@ -283,8 +283,8 @@ const Panel = memo(function Panel(props: Controls) {
 	const [editing, setEditing] = useState<Editing>();
 	const dock = anchor?.closest("[data-main-foot]") ?? null;
 	const field = Field.useActions();
-	const [catalog, setCatalog] = useState<Catalog>({ edges: [], hidden: [], root: "" });
-	const tree = useMemo(() => treeOf(catalog), [catalog]);
+	const [catalog, setCatalog] = useState<Catalog>({ edges: [], hidden: [], root: "", recent: [], tips: [] });
+	const tree = useMemo(() => treeOf(catalog, conversation), [catalog, conversation]);
 	const sheet = useSheet();
 	const [page, setPage] = useState<Page>({ kind: "tree" });
 	const read = useAction(api);
@@ -303,7 +303,7 @@ const Panel = memo(function Panel(props: Controls) {
 	// biome-ignore lint/correctness/useExhaustiveDependencies: 在撤回后首次发言、打开分支列表时重新读取分叉点。
 	useEffect(() => {
 		let ignore = false;
-		void overlap((ctx) => api.list({}, ctx)).then((result) => {
+		void overlap((ctx) => api.list({ details: expanded }, ctx)).then((result) => {
 			if (ignore) return;
 			if (result.kind === "done") setCatalog(result.value);
 			else setIssue(result.error);
