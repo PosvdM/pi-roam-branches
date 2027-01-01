@@ -447,30 +447,17 @@ test("历史分页后能改最早一屏的消息，不携带之后的聊天内�
 	await b.reload();
 	await b.settled("[data-branch-tree]");
 	await wait(`!!document.querySelector('[data-branch-actions]')`);
-	// 加载前一页时，Roam 会把当前行留在原处。持续向上翻到开头，不能用屏幕外的 innerText 判断是否加载。
-	const scroller = await b.box("[data-transcript-scroller]");
-	for (let i = 0; i < 32; i++) {
-		if (
-			await b.evaluate(
-				`document.querySelector('[data-transcript-edge="start"]') && document.body.innerText.includes('see head;')`,
-			)
-		)
-			break;
-		if (await b.evaluate(`!!document.querySelector('[data-transcript-load-earlier]')`))
-			await click("[data-transcript-load-earlier]");
-		else
-			await b.call("Input.dispatchMouseEvent", {
-				type: "mouseWheel",
-				x: Math.round(scroller.x + scroller.width / 2),
-				y: Math.round(scroller.y + scroller.height / 2),
-				deltaX: 0,
-				deltaY: -scroller.height * 3,
-			});
-		await b.evaluate(`new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))`);
-	}
-	await wait(
-		`document.querySelectorAll('[data-branch-actions]').length===58 && document.body.innerText.includes('see head;')`,
-	);
+	// 每次补页后列表会保留当前行。翻到首行和操作按钮都出现，不按固定的滚轮次数判断。
+	await b.wait(`(()=>{
+		const list=document.querySelector('[data-transcript-scroller]');
+		if (!list) return false;
+		if (list.querySelector('[data-transcript-edge="start"]') && list.querySelectorAll('[data-branch-actions]').length===58 && list.textContent.includes('see head;') && list.scrollTop<1) return true;
+		list.querySelector('[data-transcript-load-earlier]:enabled')?.click();
+		list.dispatchEvent(new WheelEvent('wheel',{deltaY:-1,bubbles:true}));
+		list.scrollTop=0;
+		return false;
+	})()`);
+	await wait(`document.body.innerText.includes('see head;')`);
 	await edit(1, "before", "Z", "see head|beforeZ; tools=0; saved=false; answers=1");
 	assert.equal(await b.evaluate('document.querySelectorAll("[data-transcript-user]").length'), 2);
 	await click("[data-branch-prev]:enabled");
@@ -855,8 +842,11 @@ test("重答切换未确认不启动，刷新和后续提问不补发，未完�
 	const file = join(lost, "web.tsx");
 	const source = await readFile(file, "utf8");
 	assert.match(source, /resolve\(true\);/);
-	await writeFile(file, source.replace("resolve(true);", 'throw new Error("unavailable");'));
-	const { b, server, send, action, wait, click, answer } = await session(t, [lost]);
+	await writeFile(
+		file,
+		source.replace("resolve(true);", 'if(action.kind === "regenerate")throw new Error("unavailable");resolve(true);'),
+	);
+	const { b, server, send, action, wait, click, answer, edit, target, as } = await session(t, [lost]);
 	await send("old", "see old;");
 	await action(0, "regenerate");
 	await wait(`document.querySelector('[data-branch-notice]')?.textContent.includes('重新生成未确认')`);
@@ -872,6 +862,15 @@ test("重答切换未确认不启动，刷新和后续提问不补发，未完�
 	await answer("see old;");
 	await wait(`!!document.querySelector('[data-branch-regenerate]')`);
 	assert.equal(await b.evaluate('document.querySelectorAll("[data-branch-prev]").length'), 0);
+	// 未启动的重答连错误记录也没有，后续提问的修改分支与它共用同一锚点。
+	await click("[data-branch-tree]");
+	await click("[data-branch-target]:enabled");
+	await answer("see old|next;");
+	await edit(1, "next", "!", "see old|next!;");
+	const { edges } = await api(server, as, target, (remote, ctx) => remote.list({}, ctx));
+	assert.equal(edges[1].anchor, edges[0].anchor);
+	assert.equal(edges[1].parent, edges[0].child);
+	await checkUnanswered(b, click, wait);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
@@ -1791,6 +1790,12 @@ test("重答中断后继续提问再编辑，两条后续都属于未生成回�
 	await wait(`!!document.querySelector('[data-notice="negative"]')`);
 	await send("more", "see unanswered|more;");
 	await edit(1, "more", "!", "see unanswered|more!;");
+	await checkUnanswered(b, click, wait);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+async function checkUnanswered(b, click, wait) {
 	await click("[data-branch-tree]");
 	await wait(`document.querySelectorAll('[data-branch-target]').length===3`);
 	assert.equal(
@@ -1799,6 +1804,4 @@ test("重答中断后继续提问再编辑，两条后续都属于未生成回�
 		),
 		2,
 	);
-	assert.deepEqual(b.errors, []);
-	assert.deepEqual(server.errors, []);
-});
+}

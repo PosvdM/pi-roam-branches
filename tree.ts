@@ -16,8 +16,8 @@ export type Branch = {
 };
 
 function branch(entry: number, text: string, answer: boolean, anchor = 0): Branch {
-	// 未完成的重答没有消息编号，但锚点之后的记录仍属于这个版本。
-	return { entry, position: entry || anchor + 1, text, answer, children: [], active: false };
+	// 重答未输出时，后续提问的修改版本可能与它共用同一锚点。
+	return { entry, position: entry || (answer ? anchor : anchor + 1), text, answer, children: [], active: false };
 }
 
 export function treeOf({ edges, hidden, root, recent, tips }: Catalog, current?: ConversationKey) {
